@@ -1,0 +1,32 @@
+diff --git a/src/gpu_fdinfo.cpp b/src/gpu_fdinfo.cpp
+index 108de6f..dc887b4 100644
+--- a/src/gpu_fdinfo.cpp
++++ b/src/gpu_fdinfo.cpp
+@@ -16,7 +16,10 @@ void GPU_fdinfo::find_fd()
+ 
+     SPDLOG_TRACE("fdinfo_dir = {}", dir);
+ 
+-    if (!fs::exists(path)) {
++    // Probe and enumerate with error_code overloads: a process may exit or
++    // become non-dumpable while we scan its fdinfo directory.
++    std::error_code scan_ec;
++    if (!fs::exists(path, scan_ec) || scan_ec) {
+         SPDLOG_DEBUG("{} does not exist", path.string());
+         return;
+     }
+@@ -26,9 +29,13 @@ void GPU_fdinfo::find_fd()
+     std::set<std::string> client_ids;
+     int total = 0;
+ 
+-    for (const auto& entry : fs::directory_iterator(path)) {
++    fs::directory_iterator it(path, scan_ec);
++    const fs::directory_iterator end_it;
++    while (!scan_ec && it != end_it) {
++        const auto entry = *it;
++        it.increment(scan_ec);
+         auto fd_path = entry.path().string();
+-        auto file = std::ifstream(fd_path);
++        std::ifstream file(fd_path);
+ 
+         if (!file.is_open())
+             continue;

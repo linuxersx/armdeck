@@ -1,0 +1,1892 @@
+#!/usr/bin/env bash
+# armdeck-install - install ArmDeck to the internal storage from Linux.
+#
+# Works on eMMC (mmcblk*), UFS (sd*), NVMe (nvme*n*) and loop devices.
+# Layout (mirrors the SD card, no boot.img):
+#
+#   <userdata>           kept, shrunk to the front (>= 8 GiB)
+#   ESP           FAT32  ARMDECK/{Image.gz,initramfs.gz,dtbs.img,cmdline.txt}
+#   ARMDECK       btrfs  system/ARMDECKSYS.A + @home/@var/@overlayA/@overlayB
+#   flashinfo            kept untouched (MTK only, optional)
+#
+# Partition numbers are not hard-coded: MTK keeps 51/52/53 when free, other
+# layouts get the smallest free numbers above userdata.  Firmware (ABL/LK)
+# finds the ESP by FAT volume and the uninstall path by GPT name, so the
+# numbers do not matter to the boot chain.
+#
+# The boot menu already scans FAT partitions on both the SD card and the
+# internal disk, so the internal ESP is bootable without any firmware change
+# and without a boot.img.
+#
+# Everything is parameter driven so a GUI can call the CLI directly:
+#   armdeck-install disks --json                       # pick a disk
+#   armdeck-install probe --target /dev/sda --json
+#   armdeck-install plan  --target /dev/sda --json
+#   armdeck-install install --target /dev/sda --yes --confirm-wipe <serial> --json-events
+#
+# Exit codes: 0 ok, 2 usage, 3 preflight, 4 confirmation, 5 write, 6 verify.
+
+set -uo pipefail
+
+PROG=${0##*/}
+VERSION=1.0
+
+# defaults
+TARGET=""
+ESP_SIZE=512M
+SYSTEM_SIZE=3G
+DATA_SIZE=16G
+BOOT_DIR=ARMDECK
+BOOT_SOURCE=""
+SYSTEM_IMAGE=""
+COPY_HOME=0
+CLONE_OVERLAY=0
+KEEP_PREV=1
+ASSUME_YES=0
+CONFIRM_WIPE=""
+DRY_RUN=0
+JSON=0
+JSON_EVENTS=0
+LOG_FILE=""
+VERIFY_SHA=1
+RESUME=0
+ALLOW_REMOVABLE=0
+
+# 安装期个性化（留空 = 保持镜像默认，不写任何 overlay 文件）
+OPT_LOCALE=""
+OPT_TIMEZONE=""
+OPT_SESSION=""
+OPT_HOSTNAME=""
+OPT_AUTOLOGIN=""
+
+# resolved target/layout (filled by prepare_target / compute_layout)
+DISK_BUS=""
+TAIL_END=""
+USERDATA_NUM=""
+USR_NUM=""
+ESP_NUM=""
+SYS_NUM=""
+DATA_NUM=""
+
+WORKDIR=""
+MOUNTS=()
+LOOPS=()
+LOCKED=0
+
+# ---------------------------------------------------------------------------
+# logging / json
+# ---------------------------------------------------------------------------
+ts() { date '+%Y-%m-%d %H:%M:%S'; }
+
+log() {
+    printf '[%s] %s\n' "$(ts)" "$*" >&2
+    if [ -n "$LOG_FILE" ]; then
+        printf '[%s] %s\n' "$(ts)" "$*" >>"$LOG_FILE" 2>/dev/null || true
+    fi
+}
+
+json_escape() {
+    # minimal JSON string escaping for controlled messages
+    local s=$1
+    s=${s//\\/\\\\}
+    s=${s//\"/\\\"}
+    s=${s//$'\n'/\\n}
+    s=${s//$'\r'/\\r}
+    s=${s//$'\t'/\\t}
+    printf '%s' "$s"
+}
+
+jmsg() {
+    # jmsg <event> <key> <value> ...
+    local event=$1; shift
+    [ "$JSON" = 1 ] || [ "$JSON_EVENTS" = 1 ] || return 0
+    local out="{\"event\":\"$(json_escape "$event")\""
+    local k v
+    while [ $# -gt 1 ]; do
+        k=$1; v=$2; shift 2
+        if [ "$k" = "code" ]; then
+            case "$v" in
+                ''|*[!0-9]*) out+=",\"$(json_escape "$k")\":\"$(json_escape "$v")\"" ;;
+                *) out+=",\"$(json_escape "$k")\":$v" ;;
+            esac
+        else
+            out+=",\"$(json_escape "$k")\":\"$(json_escape "$v")\""
+        fi
+    done
+    out+="}"
+    printf '%s\n' "$out"
+}
+
+json_num() {
+    local event=$1 key=$2 value=$3
+    [ "$JSON" = 1 ] || [ "$JSON_EVENTS" = 1 ] || return 0
+    printf '{"event":"%s","%s":%s}\n' "$(json_escape "$event")" \
+        "$(json_escape "$key")" "$value"
+}
+
+# 字节级进度（GUI 进度条用）：{"event":"progress","id":...,"percent":N,"bytes":N,"total":N}
+progress_emit() { # <step-id> <percent> <done-bytes> <total-bytes>
+    [ "$JSON_EVENTS" = 1 ] || return 0
+    printf '{"event":"progress","id":"%s","percent":%s,"bytes":%s,"total":%s}\n' \
+        "$(json_escape "$1")" "$2" "$3" "$4"
+}
+
+die() {
+    local code=$1; shift
+    log "ERROR: $*"
+    jmsg error code "$code" message "$*"
+    exit "$code"
+}
+
+step() {
+    log "==> $*"
+    jmsg step id "$*" state start
+}
+
+step_done() {
+    jmsg step id "$*" state done
+}
+
+# ---------------------------------------------------------------------------
+# misc helpers
+# ---------------------------------------------------------------------------
+cleanup() {
+    local m l under leftover
+    set +u
+
+    # 正常路径：MOUNTS 里记录的是本进程自己挂载的目录。
+    for m in "${MOUNTS[@]}"; do
+        [ -n "$m" ] && umount "$m" 2>/dev/null || true
+    done
+
+    # 兜底：命令替换/子 shell 里挂载的目录不会出现在 MOUNTS。
+    # 绝不能在这些挂载点还有效时 rm -rf，否则会删掉 SD 上的启动文件。
+    if [ -n "$WORKDIR" ] && [ -d "$WORKDIR" ]; then
+        for under in $(awk -v p="$WORKDIR" \
+            '$2 == p || index($2, p "/") == 1 {print $2}' /proc/mounts); do
+            umount -R "$under" 2>/dev/null || umount "$under" 2>/dev/null || true
+        done
+        leftover=$(awk -v p="$WORKDIR" \
+            '$2 == p || index($2, p "/") == 1 {print $2}' /proc/mounts)
+        if [ -n "$leftover" ]; then
+            log "WARNING: $WORKDIR 下仍有挂载，跳过删除: $leftover"
+            return 0
+        fi
+    fi
+
+    for l in "${LOOPS[@]}"; do
+        [ -n "$l" ] && losetup -d "$l" 2>/dev/null || true
+    done
+    if [ -n "$WORKDIR" ] && [ -d "$WORKDIR" ]; then
+        rm -rf "$WORKDIR" 2>/dev/null || true
+    fi
+}
+trap cleanup EXIT INT TERM
+
+need_root() {
+    [ "$(id -u)" = 0 ] || die 3 "需要 root"
+}
+
+need_cmd() {
+    command -v "$1" >/dev/null 2>&1
+}
+
+missing_tools() {
+    local t out=""
+    for t in sgdisk partprobe udevadm mkfs.btrfs btrfs blkid losetup \
+             findmnt mount umount cp sha256sum python3; do
+        need_cmd "$t" || out+=" $t"
+    done
+    if ! need_cmd mkfs.vfat && ! need_cmd mkfs.fat; then
+        out+=" mkfs.vfat(dosfstools)"
+    fi
+    printf '%s' "${out# }"
+}
+
+parse_size() {
+    local v=$1
+    case "$v" in
+        *[Gg]) printf '%s' "$(( ${v%[Gg]} * 1024 * 1024 * 1024 ))" ;;
+        *[Mm]) printf '%s' "$(( ${v%[Mm]} * 1024 * 1024 ))" ;;
+        *[Kk]) printf '%s' "$(( ${v%[Kk]} * 1024 ))" ;;
+        ''|*[!0-9]*) return 1 ;;
+        *) printf '%s' "$v" ;;
+    esac
+}
+
+bytes_to_mib() { printf '%s' "$(( ($1 + 1048575) / 1048576 ))"; }
+
+# round bytes up to a 1 MiB boundary, return 512-byte sectors
+align_sectors() {
+    local bytes=$1
+    printf '%s' "$(( ((bytes + 1048575) / 1048576) * 2048 ))"
+}
+
+sectors_to_bytes() { printf '%s' "$(( $1 * 512 ))"; }
+
+# ---------------------------------------------------------------------------
+# block device helpers (eMMC / UFS / NVMe / loop)
+# ---------------------------------------------------------------------------
+
+# 所有候选整盘（/sys/block 只列整盘）
+iter_disks() {
+    local b
+    for b in /sys/block/*; do
+        [ -e "$b/dev" ] || continue
+        case "${b##*/}" in
+            ram*|zram*|dm-*|md-*|sr*|*boot*|*rpmb) continue ;;
+        esac
+        printf '/dev/%s\n' "${b##*/}"
+    done
+}
+
+# 整盘下的所有分区 sysfs 目录（mmcblk0p1 / sda1 / nvme0n1p1 都支持）
+part_nodes() {
+    local id=${1##*/} p
+    for p in /sys/block/"$id"/"$id"p* /sys/block/"$id"/"$id"[0-9]*; do
+        [ -e "$p/partition" ] || continue
+        printf '%s\n' "$p"
+    done | sort -u
+}
+
+# /dev/mmcblk0 + 51 -> /dev/mmcblk0p51 ; /dev/sda + 51 -> /dev/sda51
+part_path() {
+    case "${1##*/}" in
+        mmcblk*|nvme*|loop*) printf '/dev/%sp%s\n' "${1##*/}" "$2" ;;
+        *)                   printf '/dev/%s%s\n'  "${1##*/}" "$2" ;;
+    esac
+}
+
+part_num() { cat "/sys/class/block/${1##*/}/partition" 2>/dev/null; }
+
+# 分区 -> 所属整盘
+part_parent_dev() {
+    local p
+    p=$(readlink -f "/sys/class/block/${1##*/}" 2>/dev/null || true)
+    [ -n "$p" ] || { printf '%s\n' "$1"; return 0; }
+    p=${p%/*}
+    printf '/dev/%s\n' "${p##*/}"
+}
+
+disk_bus() {
+    local id=${1##*/} type rem
+    case "$id" in
+        loop*)  echo loop; return 0 ;;
+        nvme*)  echo nvme; return 0 ;;
+        mmcblk*)
+            type=$(cat "/sys/block/$id/device/type" 2>/dev/null || true)
+            case "$type" in SD) echo sd ;; *) echo emmc ;; esac
+            return 0 ;;
+    esac
+    rem=$(cat "/sys/block/$id/removable" 2>/dev/null || echo 0)
+    if [ "$rem" = 1 ]; then
+        echo usb
+    elif readlink -f "/sys/block/$id" 2>/dev/null | grep -q /ufs; then
+        echo ufs
+    else
+        echo scsi
+    fi
+}
+
+disk_model() {
+    local id=${1##*/} v
+    v=$(cat "/sys/block/$id/device/name" 2>/dev/null || true)
+    [ -n "$v" ] || v=$(cat "/sys/block/$id/device/model" 2>/dev/null | sed 's/ *$//')
+    [ -n "$v" ] || v=$(cat "/sys/block/$id/device/wwid" 2>/dev/null || true)
+    printf '%s' "$v"
+}
+
+# 逻辑扇区相对 512 字节扇区的倍率（UFS 常见 4096 => 8）。
+# sysfs 的 start/size 永远以 512 字节扇区计数，而 sgdisk 使用设备逻辑扇区；
+# 两者混用会让 4K 盘上的 TAIL_END 只有真实值的 1/8，plan 报“没有空间留给 userdata”。
+logical_sector_ratio() {
+    local dev=$1 ss=""
+    ss=$(blockdev --getss "$dev" 2>/dev/null || true)
+    case "$ss" in
+        ''|*[!0-9]*) ss=$(cat "/sys/class/block/${dev##*/}/queue/logical_block_size" 2>/dev/null || true) ;;
+    esac
+    case "$ss" in
+        ''|*[!0-9]*) ss=512 ;;
+    esac
+    [ "$ss" -ge 512 ] || ss=512
+    printf '%s' "$(( ss / 512 ))"
+}
+
+# GPT 最后一个可用扇区（返回值统一换算成闭区间的 512 字节扇区号）
+disk_tail_end() {
+    local dev=$1 last ratio
+    last=$(LC_ALL=C sgdisk -p "$dev" 2>/dev/null |
+        sed -n 's/.*[Ll]ast usable sector is \([0-9][0-9]*\).*/\1/p' | tail -1)
+    [ -n "$last" ] || return 1
+    ratio=$(logical_sector_ratio "$dev")
+    printf '%s' "$(( (last + 1) * ratio - 1 ))"
+}
+
+# 已用分区号（来自 GPT，不依赖 sysfs 是否已刷新）。
+# 忽略无名字的无效残留行（TypeGUID 全 0 但 LBA 非 0，sgdisk 显示为 FFFF 空名）。
+# Used partition numbers from GPT; ignore nameless stale entries.
+gpt_used_nums() {
+    LC_ALL=C sgdisk -p "$1" 2>/dev/null |
+        awk '$1 ~ /^[0-9]+$/ && NF >= 6 { print $1 }' | tr '\n' ' '
+}
+
+part_num_by_name() {
+    LC_ALL=C sgdisk -p "$2" 2>/dev/null |
+        awk -v n="$1" '$1 ~ /^[0-9]+$/ && $NF == n { print $1; exit }'
+}
+
+# GPT 表项上限（sgdisk -p 输出 "Partition table holds up to N entries"）
+gpt_max_entries() {
+    local n
+    n=$(LC_ALL=C sgdisk -p "$1" 2>/dev/null |
+        sed -n 's/.*Partition table holds up to \([0-9][0-9]*\) entries.*/\1/p' | tail -1)
+    case "$n" in
+        ''|*[!0-9]*) n=128 ;;
+    esac
+    [ "$n" -gt 128 ] && n=128
+    [ "$n" -gt 0 ] || n=128
+    printf '%s' "$n"
+}
+
+# 在给定最小号之后挑一个空闲分区号；MTK 布局优先沿用 51/52/53，
+# 但绝不能超过该盘 GPT 表项上限（例如 Odin3 UFS 只有 32 项）。
+next_free_num() {
+    local used=" $1 " min=$2 max=${3:-128} n
+    case "$max" in
+        ''|*[!0-9]*) max=128 ;;
+    esac
+    [ "$max" -gt 128 ] && max=128
+    [ "$max" -gt 0 ] || max=128
+    for n in 51 52 53; do
+        [ "$n" -gt "$min" ] || continue
+        [ "$n" -le "$max" ] || continue
+        case "$used" in *" $n "*) continue ;; esac
+        printf '%s' "$n"; return 0
+    done
+    n=$((min + 1))
+    while [ "$n" -le "$max" ]; do
+        case "$used" in *" $n "*) n=$((n + 1)) ;; *) printf '%s' "$n"; return 0 ;; esac
+    done
+    return 1
+}
+
+# 某个挂载点是否位于这块盘上（含它的分区）
+mount_on_disk() {
+    local id=${1##*/} mp=$2 majmin mnt tgt
+    while read -r majmin mnt; do
+        [ "$mnt" = "$mp" ] || continue
+        tgt=$(readlink -f "/sys/dev/block/$majmin" 2>/dev/null || true)
+        case "$tgt" in
+            */block/"$id"|*/block/"$id"/*) return 0 ;;
+        esac
+    done <<EOF
+$(awk '{print $3, $5}' /proc/self/mountinfo)
+EOF
+    return 1
+}
+
+disk_holds_running_root() {
+    mount_on_disk "$1" / || mount_on_disk "$1" /sysroot || mount_on_disk "$1" /boot
+}
+
+disk_mounted() {
+    local id=${1##*/} d
+    for d in /dev/"$id" /dev/"$id"p* /dev/"$id"[0-9]*; do
+        [ -e "$d" ] || continue
+        is_mounted "$d" && return 0
+    done
+    return 1
+}
+
+# find a partition by GPT PARTNAME on any disk (or one disk)
+part_by_name() {
+    local name=$1 disk=${2:-} b p
+    for b in $(iter_disks); do
+        [ -n "$disk" ] && [ "$b" != "$disk" ] && continue
+        for p in $(part_nodes "$b"); do
+            grep -q "^PARTNAME=${name}$" "$p/uevent" 2>/dev/null || continue
+            printf '/dev/%s\n' "${p##*/}"
+            return 0
+        done
+    done
+
+    # Partitions added at runtime through BLKPG may have no PARTNAME in sysfs.
+    # Fall back to reading the GPT names with blkid.
+    for b in $(iter_disks); do
+        [ -n "$disk" ] && [ "$b" != "$disk" ] && continue
+        for p in $(part_nodes "$b"); do
+            [ "$(part_name_of "/dev/${p##*/}")" = "$name" ] || continue
+            printf '/dev/%s\n' "${p##*/}"
+            return 0
+        done
+    done
+    return 1
+}
+
+part_by_any() {
+    local disk="${1:-}" n dev
+    shift || true
+    for n in "$@"; do
+        dev=$(part_by_name "$n" "$disk" || true)
+        if [ -n "$dev" ]; then printf '%s\n' "$dev"; return 0; fi
+    done
+    return 1
+}
+
+part_name_of() {
+    blkid -p "$1" 2>/dev/null |
+        sed -n 's/.*PART_ENTRY_NAME="\([^"]*\)".*/\1/p'
+}
+
+part_start() { cat "/sys/class/block/${1##*/}/start" 2>/dev/null; }
+part_size()  { cat "/sys/class/block/${1##*/}/size" 2>/dev/null; }
+
+disk_size_bytes() {
+    local sz
+    sz=$(cat "/sys/class/block/${1##*/}/size" 2>/dev/null) || return 1
+    printf '%s' "$(( sz * 512 ))"
+}
+
+is_mounted() {
+    local dev=$1
+    awk -v d="$dev" '$1==d {found=1} END{exit !found}' /proc/mounts
+}
+
+ensure_not_mounted() {
+    local dev=$1
+    if is_mounted "$dev"; then
+        die 3 "$dev 已经挂载，请先卸载"
+    fi
+}
+
+do_mount() { # <src> <dir> [opts...]
+    local src=$1 dir=$2; shift 2
+    mkdir -p "$dir" || die 5 "无法创建 $dir"
+    mount "$@" "$src" "$dir" || die 5 "挂载失败: $src -> $dir"
+    MOUNTS+=("$dir")
+}
+
+do_umount() {
+    local dir=$1 i
+    umount "$dir" 2>/dev/null || return 1
+    for i in "${!MOUNTS[@]}"; do
+        [ "${MOUNTS[$i]}" = "$dir" ] && unset 'MOUNTS[$i]'
+    done
+    return 0
+}
+
+mount_point_of() {
+    awk -v d="$1" '$1==d {print $2; exit}' /proc/mounts
+}
+
+# Reuse an existing mount when possible (exFAT/vfat refuse a second mount with
+# a different rw/ro state), otherwise mount it ourselves.
+# 注意：必须通过全局 MOUNT_RESULT 返回挂载点，不能用 $(...) 调用——
+# 命令替换跑在子 shell 里，MOUNTS+= 的修改不会回到父 shell，cleanup 会漏卸。
+MOUNT_RESULT=""
+ensure_mounted() { # <dev> <dir> [mount args...]
+    local dev=$1 dir=$2 mp
+    shift 2
+    mp=$(mount_point_of "$dev")
+    if [ -n "$mp" ]; then
+        # 已经是别人挂载的：复用，但不记进 MOUNTS，cleanup 不卸载外部挂载。
+        MOUNT_RESULT=$mp
+        return 0
+    fi
+    do_mount "$dev" "$dir" "$@"
+    MOUNT_RESULT=$dir
+}
+
+# ---------------------------------------------------------------------------
+# detection
+# ---------------------------------------------------------------------------
+detect_target() {
+    local d name score best="" best_score=-1
+    # 优先：非可移除、MMC（Air Mini/Konkr 的 11S000）、且有 userdata 的盘
+    for d in $(iter_disks); do
+        case "${d##*/}" in loop*) continue ;; esac
+        if [ "$(cat "/sys/block/${d##*/}/removable" 2>/dev/null)" = 1 ] &&
+           [ "$ALLOW_REMOVABLE" != 1 ]; then
+            continue
+        fi
+        part_by_name userdata "$d" >/dev/null 2>&1 || continue
+        score=0
+        [ "$(cat "/sys/block/${d##*/}/removable" 2>/dev/null)" = 0 ] && score=$((score + 10))
+        [ "$(cat "/sys/block/${d##*/}/device/type" 2>/dev/null)" = MMC ] && score=$((score + 5))
+        name=$(cat "/sys/block/${d##*/}/device/name" 2>/dev/null || true)
+        [ "$name" = "11S000" ] && score=$((score + 5))
+        if [ "$score" -gt "$best_score" ]; then
+            best=$d
+            best_score=$score
+        fi
+    done
+    [ -n "$best" ] || return 1
+    printf '%s\n' "$best"
+}
+
+detect_sd() {
+    local d
+    # 测试用：显式指定假 SD 整盘（例如带分区表的 loop 镜像）。
+    # 生产环境不设置该变量，行为不变。
+    if [ -n "${ARMDECK_INSTALL_SD_DISK:-}" ]; then
+        printf '%s\n' "$ARMDECK_INSTALL_SD_DISK"
+        return 0
+    fi
+    for d in $(iter_disks); do
+        case "${d##*/}" in mmcblk*) ;; *) continue ;; esac
+        [ "$(cat "/sys/block/${d##*/}/device/type" 2>/dev/null)" = SD ] || continue
+        if part_by_any "$d" ESP >/dev/null 2>&1 ||
+           part_by_name ARMDECK "$d" >/dev/null 2>&1; then
+            printf '%s\n' "$d"
+            return 0
+        fi
+    done
+    return 1
+}
+
+cid_serial() {
+    local disk=$1 id host serial
+    id=${disk##*/}
+    serial=$(cat "/sys/block/$id/device/serial" 2>/dev/null || true)
+    [ -n "$serial" ] || serial=$(cat "/sys/block/$id/device/wwid" 2>/dev/null || true)
+    [ -n "$serial" ] && { printf '%s' "$serial"; return 0; }
+    host=${id/mmcblk/mmc}
+    for b in /sys/class/mmc_host/"$host"/"$host":*; do
+        [ -e "$b/serial" ] || continue
+        serial=$(cat "$b/serial" 2>/dev/null || true)
+        [ -n "$serial" ] && { printf '%s' "$serial"; return 0; }
+    done
+    printf '%s' "$(disk_size_bytes "$disk")"
+}
+
+# ---------------------------------------------------------------------------
+# SD source preparation
+# ---------------------------------------------------------------------------
+SD_DISK=""
+SD_ESP=""
+SD_SYS=""
+SD_DATA=""
+SD_ESP_MNT=""
+SD_SYS_MNT=""
+SD_DATA_MNT=""
+SYSTEM_IMAGE_RESOLVED=""
+BOOT_SOURCE_RESOLVED=""
+SYSTEM_IMAGE_BYTES=0
+BOOT_FILES_BYTES=0
+
+prepare_sd_source() {
+    SD_DISK=$(detect_sd || true)
+    if [ -z "$SD_DISK" ]; then
+        die 3 "找不到 SD 卡（需要 ESP / ARMDECK 分区）"
+    fi
+    SD_ESP=$(part_by_any "$SD_DISK" ESP || true)
+    SD_SYS=$(part_by_any "$SD_DISK" ARMDECK || true)
+    [ -n "$SD_ESP" ] || die 3 "SD 上找不到 ESP 分区"
+    [ -n "$SD_SYS" ] || die 3 "SD 上找不到 ARMDECK 分区"
+    SD_DATA="$SD_SYS"
+
+    SD_ESP_MNT="$WORKDIR/sd_esp"
+    SD_SYS_MNT="$WORKDIR/sd_sys"
+    SD_DATA_MNT="$WORKDIR/sd_data"
+
+    ensure_mounted "$SD_ESP" "$SD_ESP_MNT" -t vfat -o rw
+    SD_ESP_MNT=$MOUNT_RESULT
+
+    # p1 ESP + p2 btrfs ARMDECK（rootfs 在 system/ARMDECKSYS.A/B）
+    do_mount "$SD_DATA" "$SD_DATA_MNT" -t btrfs -o ro,subvolid=5
+    SD_SYS_MNT="$SD_DATA_MNT"
+    if [ -n "$SYSTEM_IMAGE" ]; then
+        SYSTEM_IMAGE_RESOLVED="$SYSTEM_IMAGE"
+    elif [ -f "$SD_DATA_MNT/system/ARMDECKSYS.A" ]; then
+        SYSTEM_IMAGE_RESOLVED="$SD_DATA_MNT/system/ARMDECKSYS.A"
+    elif [ -f "$SD_DATA_MNT/system/ARMDECKSYS.B" ]; then
+        SYSTEM_IMAGE_RESOLVED="$SD_DATA_MNT/system/ARMDECKSYS.B"
+    else
+        die 3 "SD 的 ARMDECK 分区里找不到 system/ARMDECKSYS.A/B"
+    fi
+
+    BOOT_SOURCE_RESOLVED=${BOOT_SOURCE:-"$SD_ESP_MNT/ARMDECK"}
+    [ -f "$BOOT_SOURCE_RESOLVED/Image.gz" ] ||
+        die 3 "缺少 $BOOT_SOURCE_RESOLVED/Image.gz"
+    [ -f "$BOOT_SOURCE_RESOLVED/initramfs.gz" ] ||
+        die 3 "缺少 $BOOT_SOURCE_RESOLVED/initramfs.gz"
+    [ -f "$BOOT_SOURCE_RESOLVED/dtbs.img" ] ||
+        die 3 "缺少 $BOOT_SOURCE_RESOLVED/dtbs.img"
+
+    [ -f "$SYSTEM_IMAGE_RESOLVED" ] ||
+        die 3 "缺少系统镜像 $SYSTEM_IMAGE_RESOLVED"
+    SYSTEM_IMAGE_BYTES=$(stat -c %s "$SYSTEM_IMAGE_RESOLVED" 2>/dev/null || echo 0)
+    [ "$SYSTEM_IMAGE_BYTES" -gt 0 ] || die 3 "系统镜像为空"
+    BOOT_FILES_BYTES=$(( $(stat -c %s "$BOOT_SOURCE_RESOLVED/Image.gz") +
+                          $(stat -c %s "$BOOT_SOURCE_RESOLVED/initramfs.gz") +
+                          $(stat -c %s "$BOOT_SOURCE_RESOLVED/dtbs.img") ))
+}
+
+# ---------------------------------------------------------------------------
+# target geometry / plan
+# ---------------------------------------------------------------------------
+P49=""
+P49_START=0
+P49_SIZE=0
+P50=""
+P50_START=0
+TARGET_SIZE=0
+TARGET_MODEL=""
+TARGET_SERIAL=""
+
+ESP_DEV=""
+SYS_DEV=""
+DATA_DEV=""
+ESP_SEC=0
+SYS_SEC=0
+DATA_SEC=0
+ESP_START=0
+ESP_END=0
+SYS_START=0
+SYS_END=0
+DATA_START=0
+DATA_END=0
+
+# constraints
+MIN_ESP_BYTES=0
+MIN_SYS_BYTES=0
+MIN_DATA_BYTES=$((4 * 1024 * 1024 * 1024))
+MIN_USERDATA_BYTES=$((8 * 1024 * 1024 * 1024))
+ESP_BYTES=0
+SYS_BYTES=0
+DATA_BYTES=0
+
+prepare_target() {
+    local need_userdata=${1:-1} p start nm blockers=""
+    if [ -z "$TARGET" ]; then
+        TARGET=$(detect_target || true)
+        [ -n "$TARGET" ] || die 3 "找不到内置存储（用 disks 列出候选，或 --target 指定）"
+    fi
+    [ -b "$TARGET" ] || die 3 "目标不是块设备: $TARGET"
+    [ -e "/sys/class/block/${TARGET##*/}/partition" ] &&
+        die 3 "$TARGET 是分区，不是整盘设备"
+    need_cmd sgdisk || die 3 "缺少 sgdisk（gptfdisk），无法读取/修改 GPT"
+
+    DISK_BUS=$(disk_bus "$TARGET")
+    TARGET_MODEL=$(disk_model "$TARGET")
+    TARGET_SIZE=$(disk_size_bytes "$TARGET" 2>/dev/null || echo 0)
+    TARGET_SERIAL=$(cid_serial "$TARGET")
+
+    if disk_holds_running_root "$TARGET"; then
+        die 3 "$TARGET 承载正在运行的系统，拒绝写入"
+    fi
+    if [ "$(cat "/sys/block/${TARGET##*/}/removable" 2>/dev/null)" = 1 ] &&
+       [ "$ALLOW_REMOVABLE" != 1 ]; then
+        die 3 "$TARGET 是可移除介质（SD/USB），确认要写入请加 --allow-removable"
+    fi
+    if disk_mounted "$TARGET"; then
+        die 3 "$TARGET 或其分区已挂载，请先卸载"
+    fi
+
+    if [ "$need_userdata" != 1 ]; then
+        return 0
+    fi
+
+    P49=$(part_by_name userdata "$TARGET" || true)
+    [ -n "$P49" ] || die 3 "目标上没有 userdata 分区"
+    USERDATA_NUM=$(part_num "$P49")
+    [ -n "$USERDATA_NUM" ] || USERDATA_NUM=$(part_num_by_name userdata "$TARGET")
+    [ -n "$USERDATA_NUM" ] || die 3 "无法确定 userdata 的分区号"
+
+    P49_START=$(part_start "$P49")
+    P49_SIZE=$(part_size "$P49")
+    [ -n "$P49_START" ] && [ -n "$P49_SIZE" ] || die 3 "无法读取 userdata 的扇区信息"
+
+    TAIL_END=$(disk_tail_end "$TARGET")
+    [ -n "$TAIL_END" ] || die 3 "无法读取 GPT 可用扇区（sgdisk -p 输出异常）"
+
+    # MTK: flashinfo 紧跟在 userdata 后面，尾部空间到它前面为止。
+    P50=$(part_by_name flashinfo "$TARGET" || true)
+    if [ -n "$P50" ]; then
+        P50_START=$(part_start "$P50")
+        if [ -n "$P50_START" ] && [ "$P50_START" -le "$TAIL_END" ]; then
+            TAIL_END=$((P50_START - 1))
+        fi
+    fi
+
+    # userdata 之后除 flashinfo / 已装的 ARMDECK* 外不允许有别的分区，
+    # 否则会静默占用别人的空间。
+    for p in $(part_nodes "$TARGET"); do
+        nm=$(part_name_of "/dev/${p##*/}" || true)
+        start=$(cat "$p/start" 2>/dev/null || true)
+        [ -n "$start" ] || continue
+        [ "$start" -ge "$((P49_START + P49_SIZE))" ] || continue
+        case "$nm" in
+            ARMDECK*|ESP|flashinfo) continue ;;
+        esac
+        blockers+=" ${nm:-unknown}(p$(cat "$p/partition" 2>/dev/null))"
+    done
+    [ -z "$blockers" ] ||
+        die 3 "userdata 之后还有分区，无法安全占用尾部空间:$blockers"
+
+    ensure_not_mounted "$P49"
+}
+
+compute_constraints() {
+    MIN_ESP_BYTES=$(( BOOT_FILES_BYTES + 64 * 1024 * 1024 ))
+    [ "$MIN_ESP_BYTES" -lt $((128 * 1024 * 1024)) ] &&
+        MIN_ESP_BYTES=$((128 * 1024 * 1024))
+    # 新布局只有 ESP + DATA；DATA 需要容纳 rootfs A/B 两槽 + @home/@var 余量。
+    MIN_SYS_BYTES=0
+    MIN_DATA_BYTES=$(( SYSTEM_IMAGE_BYTES * 2 + 2 * 1024 * 1024 * 1024 ))
+    [ "$MIN_DATA_BYTES" -lt $((4 * 1024 * 1024 * 1024)) ] &&
+        MIN_DATA_BYTES=$((4 * 1024 * 1024 * 1024))
+}
+
+compute_layout() {
+    local free_end free_sec total_tail used gpt_max
+    free_end=$TAIL_END
+    free_sec=$(( free_end - P49_START + 1 ))
+
+    ESP_SEC=$(align_sectors "$ESP_BYTES")
+    DATA_SEC=$(align_sectors "$DATA_BYTES")
+    [ "$ESP_SEC" -ge 2048 ] || ESP_SEC=2048
+    [ "$DATA_SEC" -ge 2048 ] || DATA_SEC=2048
+
+    # 新两分区布局：userdata 前部保留，尾部只创建 ESP + ARMDECK(btrfs)。
+    total_tail=$(( ESP_SEC + DATA_SEC ))
+    USERDATA_SEC=$(( free_sec - total_tail ))
+    [ "$USERDATA_SEC" -gt 0 ] || die 3 "没有空间留给 userdata"
+    USERDATA_SEC=$(( (USERDATA_SEC / 2048) * 2048 ))
+
+    USERDATA_START=$P49_START
+    USERDATA_END=$(( USERDATA_START + USERDATA_SEC - 1 ))
+    ESP_START=$(( USERDATA_END + 1 ))
+    ESP_END=$(( ESP_START + ESP_SEC - 1 ))
+    DATA_START=$(( ESP_END + 1 ))
+    DATA_END=$(( DATA_START + DATA_SEC - 1 ))
+    SYS_START=0; SYS_END=0; SYS_NUM=""
+    [ "$DATA_END" -le "$free_end" ] || die 3 "布局越界"
+
+    used=$(gpt_used_nums "$TARGET")
+    gpt_max=$(gpt_max_entries "$TARGET")
+    USR_NUM=$USERDATA_NUM
+    ESP_NUM=$(next_free_num "$used" "$USR_NUM" "$gpt_max") ||
+        die 3 "没有空闲分区号给 ESP（GPT 表项上限 $gpt_max）"
+    used="$used $ESP_NUM"
+    DATA_NUM=$(next_free_num "$used" "$ESP_NUM" "$gpt_max") ||
+        die 3 "没有空闲分区号给 ARMDECK（GPT 表项上限 $gpt_max）"
+
+    [ "$(( USERDATA_SEC * 512 ))" -ge "$MIN_USERDATA_BYTES" ] ||
+        die 3 "userdata 只剩 $(bytes_to_mib "$(sectors_to_bytes "$USERDATA_SEC")") MiB，低于 $(bytes_to_mib "$MIN_USERDATA_BYTES") MiB；请减小 DATA/ESP"
+    [ "$DATA_SEC" -ge $(( MIN_DATA_BYTES / 512 )) ] ||
+        die 3 "ARMDECK 只剩 $(bytes_to_mib "$(sectors_to_bytes "$DATA_SEC")") MiB，低于 $(bytes_to_mib "$MIN_DATA_BYTES") MiB"
+}
+
+print_layout() {
+    local esp_mib data_mib user_mib free_mib
+    esp_mib=$(bytes_to_mib "$(sectors_to_bytes "$ESP_SEC")")
+    data_mib=$(bytes_to_mib "$(sectors_to_bytes "$DATA_SEC")")
+    user_mib=$(bytes_to_mib "$(sectors_to_bytes "$USERDATA_SEC")")
+    free_mib=$(bytes_to_mib "$(sectors_to_bytes "$(( TAIL_END - P49_START + 1 ))")")
+    cat >&2 <<EOF2
+
+内置存储: $TARGET  $TARGET_MODEL  $DISK_BUS  serial=$TARGET_SERIAL  $(bytes_to_mib "$TARGET_SIZE") MiB
+原 userdata 区域: ${free_mib} MiB
+
+最终布局（新两分区布局，Linux 分区在尾部）:
+  p$USR_NUM  userdata      ${user_mib} MiB  (前部保留)
+  p$ESP_NUM  ESP           ${esp_mib} MiB  FAT32
+  p$DATA_NUM  ARMDECK       ${data_mib} MiB  btrfs (rootfs A/B + @home/@var/@overlayA/B)
+$( [ -n "${P50:-}" ] && printf '  p%s  flashinfo     保留不动\n' "$(part_num "$P50")" )
+系统镜像: $SYSTEM_IMAGE_RESOLVED ($(bytes_to_mib "$SYSTEM_IMAGE_BYTES") MiB)
+启动文件: $BOOT_SOURCE_RESOLVED ($(bytes_to_mib "$BOOT_FILES_BYTES") MiB)
+EOF2
+}
+
+# ---------------------------------------------------------------------------
+# probe / plan
+# ---------------------------------------------------------------------------
+cmd_probe() {
+    need_root
+    WORKDIR=$(mktemp -d /tmp/armdeck-install.XXXXXX) || die 5 "mktemp 失败"
+    prepare_target
+    prepare_sd_source
+    compute_constraints
+
+    local tools installed
+    tools=$(missing_tools)
+    if part_by_any "$TARGET" ESP >/dev/null 2>&1; then
+        installed=true
+    else
+        installed=false
+    fi
+    if [ "$JSON" = 1 ]; then
+        printf '{'
+        printf '"target":{"path":"%s","bus":"%s","model":"%s","serial":"%s","size_bytes":%s,"tail_end":%s},' \
+            "$(json_escape "$TARGET")" "$DISK_BUS" "$(json_escape "$TARGET_MODEL")" \
+            "$(json_escape "$TARGET_SERIAL")" "$TARGET_SIZE" "${TAIL_END:-0}"
+        printf '"userdata":{"path":"%s","start":%s,"sectors":%s},' \
+            "$(json_escape "$P49")" "$P49_START" "$P49_SIZE"
+        printf '"installed":%s,' "$installed"
+        printf '"sd":{"path":"%s","esp":"%s","system":"%s","data":"%s"},' \
+            "$(json_escape "$SD_DISK")" "$(json_escape "$SD_ESP")" \
+            "$(json_escape "$SD_SYS")" "$(json_escape "$SD_DATA")"
+        printf '"system_image":{"path":"%s","bytes":%s},' \
+            "$(json_escape "$SYSTEM_IMAGE_RESOLVED")" "$SYSTEM_IMAGE_BYTES"
+        printf '"boot_source":{"path":"%s","bytes":%s},' \
+            "$(json_escape "$BOOT_SOURCE_RESOLVED")" "$BOOT_FILES_BYTES"
+        printf '"defaults":{"esp_size":"512M","system_size":"0G","data_size":"16G"},'
+        printf '"constraints":{"min_esp_bytes":%s,"min_system_bytes":0,"min_data_bytes":%s,"min_userdata_bytes":%s},' \
+            "$MIN_ESP_BYTES" "$MIN_DATA_BYTES" "$MIN_USERDATA_BYTES"
+        printf '"missing_tools":"%s"' "$(json_escape "$tools")"
+        printf '}\n'
+    else
+        cat >&2 <<EOF
+目标: $TARGET  $TARGET_MODEL  $DISK_BUS  serial=$TARGET_SERIAL  $(bytes_to_mib "$TARGET_SIZE") MiB
+userdata: $P49 (p$USERDATA_NUM)  start=$P49_START sectors=$P49_SIZE
+已安装内置 Linux: $([ "$installed" = true ] && echo 是 || echo 否)
+SD: $SD_DISK
+  ESP:    $SD_ESP
+  system: $SD_SYS
+  data:   $SD_DATA
+系统镜像: $SYSTEM_IMAGE_RESOLVED ($(bytes_to_mib "$SYSTEM_IMAGE_BYTES") MiB)
+启动文件: $BOOT_SOURCE_RESOLVED ($(bytes_to_mib "$BOOT_FILES_BYTES") MiB)
+默认: ESP 512M / ARMDECK(btrfs) 16G（包含 rootfs A/B 与数据）
+缺失工具: ${tools:-无}
+EOF
+    fi
+}
+
+resolve_sizes() {
+    ESP_BYTES=$(parse_size "$ESP_SIZE") || die 2 "ESP 大小无效: $ESP_SIZE"
+    # --system-size 保留兼容 GUI 旧参数，但新布局没有独立系统分区，忽略该值。
+    SYS_BYTES=0
+    if [ "$DATA_SIZE" = auto ]; then
+        DATA_BYTES=$((16 * 1024 * 1024 * 1024))
+    else
+        DATA_BYTES=$(parse_size "$DATA_SIZE") || die 2 "ARMDECK 大小无效: $DATA_SIZE"
+    fi
+    [ "$ESP_BYTES" -ge "$MIN_ESP_BYTES" ] ||
+        die 3 "ESP 至少需要 $MIN_ESP_BYTES 字节"
+    [ "$DATA_BYTES" -ge "$MIN_DATA_BYTES" ] ||
+        die 3 "ARMDECK 至少需要 $MIN_DATA_BYTES 字节（rootfs A/B + 数据余量）"
+}
+
+cmd_plan() {
+    need_root
+    validate_customize
+    WORKDIR=$(mktemp -d /tmp/armdeck-install.XXXXXX) || die 5 "mktemp 失败"
+    prepare_target
+    prepare_sd_source
+    compute_constraints
+
+    resolve_sizes
+    compute_layout
+
+    if part_by_any "$TARGET" ESP >/dev/null 2>&1; then
+        log "警告：检测到已安装内置 Linux；该计划会再次缩小 userdata，重装请先恢复 GPT"
+    fi
+
+    if [ "$JSON" = 1 ]; then
+        printf '{'
+        printf '"target":"%s","esp_size_bytes":%s,"system_size_bytes":0,"data_size_bytes":%s,"userdata_size_bytes":%s,' \
+            "$(json_escape "$TARGET")" "$(sectors_to_bytes "$ESP_SEC")" \
+            "$(sectors_to_bytes "$DATA_SEC")" "$(sectors_to_bytes "$USERDATA_SEC")"
+        printf '"partitions":['
+        printf '{"number":%s,"name":"userdata","start":%s,"end":%s,"type":"0700"},' \
+            "$USR_NUM" "$USERDATA_START" "$USERDATA_END"
+        printf '{"number":%s,"name":"ESP","start":%s,"end":%s,"type":"EF00"},' \
+            "$ESP_NUM" "$ESP_START" "$ESP_END"
+        printf '{"number":%s,"name":"ARMDECK","start":%s,"end":%s,"type":"8300"}' \
+            "$DATA_NUM" "$DATA_START" "$DATA_END"
+        printf '],"serial":"%s","bus":"%s","tail_end":%s,' \
+            "$(json_escape "$TARGET_SERIAL")" "$DISK_BUS" "$TAIL_END"
+        printf '"customize":{"locale":"%s","timezone":"%s","session":"%s","hostname":"%s","autologin":"%s"},' \
+            "${OPT_LOCALE:-keep}" "${OPT_TIMEZONE:-keep}" "${OPT_SESSION:-keep}" \
+            "${OPT_HOSTNAME:-keep}" "${OPT_AUTOLOGIN:-keep}"
+        printf '"warnings":[]}\n' 
+    else
+        print_layout
+        printf '\n仅计划，未写入。执行 install 才会应用。\n' >&2
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# install helpers
+# ---------------------------------------------------------------------------
+BACKUP_DIR=""
+
+backup_gpt() {
+    local stamp out
+    stamp=$(date '+%Y%m%d-%H%M%S')
+    local base="$SD_ESP_MNT"
+    if ! { mkdir -p "$base/.armdeck-rw" && rmdir "$base/.armdeck-rw"; } 2>/dev/null; then
+        base="$SD_SYS_MNT"
+    fi
+    if ! { mkdir -p "$base/.armdeck-rw" && rmdir "$base/.armdeck-rw"; } 2>/dev/null; then
+        base=/var/tmp
+    fi
+    BACKUP_DIR="$base/armdeck-install-backup/$stamp"
+    mkdir -p "$BACKUP_DIR" || die 5 "无法创建备份目录 $BACKUP_DIR"
+    sgdisk --backup="$BACKUP_DIR/gpt.bin" "$TARGET" >/dev/null 2>&1 ||
+        die 5 "GPT 备份失败"
+    sgdisk --print "$TARGET" >"$BACKUP_DIR/gpt.txt" 2>&1 || true
+    printf '%s\n' "$BACKUP_DIR" >"$WORKDIR/backup-dir"
+    log "GPT 已备份到 $BACKUP_DIR/gpt.bin"
+    jmsg backup path "$BACKUP_DIR"
+}
+
+restore_gpt_backup() {
+    [ -n "${BACKUP_DIR:-}" ] && [ -f "$BACKUP_DIR/gpt.bin" ] || return 0
+    log "正在恢复 GPT 备份: $BACKUP_DIR/gpt.bin"
+    sgdisk --load-backup="$BACKUP_DIR/gpt.bin" "$TARGET" >/dev/null 2>&1 || true
+    partprobe "$TARGET" 2>/dev/null || true
+    udevadm settle 2>/dev/null || true
+}
+
+# 清理 ABL 卸载等方式遗留的无效 GPT 表项：TypeGUID 全 0 但 Starting/Ending LBA
+# 仍有值（内核会忽略，但 sgdisk 做重叠检测时会冲突）。同时更新主/备 GPT CRC。
+# Clean stale GPT entries (zero TypeGUID with non-zero LBA) and fix both CRCs.
+cleanup_stale_gpt_entries() {
+    local dev="$1" ss count
+    need_cmd python3 || die 5 "缺少 python3，无法清理无效 GPT 残留项"
+    ss=$(( $(logical_sector_ratio "$dev") * 512 ))
+    count=$(python3 - "$dev" "$ss" <<'PY'
+import binascii
+import os
+import struct
+import sys
+
+dev = sys.argv[1]
+ss = int(sys.argv[2])
+if ss not in (512, 1024, 2048, 4096):
+    ss = 512
+
+f = open(dev, "r+b", buffering=0)
+
+def read_at(off, n):
+    f.seek(off)
+    return bytearray(f.read(n))
+
+hdr = read_at(ss, 512)
+if bytes(hdr[:8]) != b"EFI PART":
+    raise SystemExit("primary GPT header not found")
+hdr_size = struct.unpack_from("<I", hdr, 12)[0]
+if hdr_size < 92 or hdr_size > ss:
+    raise SystemExit("invalid GPT header size")
+alt_lba = struct.unpack_from("<Q", hdr, 32)[0]
+ent_lba = struct.unpack_from("<Q", hdr, 72)[0]
+num, esz = struct.unpack_from("<II", hdr, 80)
+if esz < 128 or num == 0 or num > 4096:
+    raise SystemExit("invalid GPT entry geometry")
+entries = read_at(ent_lba * ss, num * esz)
+
+bhdr = read_at(alt_lba * ss, 512)
+if bytes(bhdr[:8]) != b"EFI PART":
+    raise SystemExit("backup GPT header not found")
+bent_lba = struct.unpack_from("<Q", bhdr, 72)[0]
+bentries = read_at(bent_lba * ss, num * esz)
+
+changed = 0
+for table in (entries, bentries):
+    for i in range(num):
+        off = i * esz
+        e = table[off:off + esz]
+        if any(e[:16]):
+            continue  # type GUID non-zero -> valid partition
+        if any(e):
+            # stale entry: type GUID zero but other fields (LBA/name/attrs) not zero
+            table[off:off + esz] = b"\0" * esz
+            if table is entries:
+                changed += 1
+
+if changed:
+    # keep primary and backup entry arrays in sync (both cleaned)
+    f.seek(ent_lba * ss)
+    f.write(entries)
+    f.seek(bent_lba * ss)
+    f.write(bentries)
+    for h, target_off in ((hdr, ss), (bhdr, alt_lba * ss)):
+        crc = binascii.crc32(bytes(entries if h is hdr else bentries)) & 0xffffffff
+        struct.pack_into("<I", h, 88, crc)
+        struct.pack_into("<I", h, 16, 0)
+        hcrc = binascii.crc32(bytes(h[:hdr_size])) & 0xffffffff
+        struct.pack_into("<I", h, 16, hcrc)
+        f.seek(target_off)
+        f.write(h[:hdr_size])
+    f.flush()
+    os.fsync(f.fileno())
+f.close()
+print(changed)
+PY
+) || die 5 "清理无效 GPT 残留项失败"
+    if [ "${count:-0}" -gt 0 ] 2>/dev/null; then
+        sync
+        partprobe "$dev" 2>/dev/null || true
+        udevadm settle 2>/dev/null || true
+        log "已清理 $count 条无效 GPT 残留表项"
+        jmsg gpt-cleanup count "$count"
+    fi
+}
+
+write_test() {
+    local size_mib=32 tmp offset_bytes
+    tmp="$WORKDIR/write-test"
+    mkdir -p "$tmp"
+    # 只测试原 userdata 尾部、即将划给 ARMDECK 分区的区域，绝不触碰
+    # 前面要保留的 userdata 数据区（否则会破坏原 Android userdata）。
+    offset_bytes=$(( $(sectors_to_bytes "$((USERDATA_END + 1))") ))
+
+    step "write-test"
+    dd if=/dev/urandom of="$tmp/in.bin" bs=1M count="$size_mib" status=none ||
+        die 5 "生成写测试数据失败"
+    dd if="$tmp/in.bin" of="$TARGET" bs=1M count="$size_mib" \
+        oflag=seek_bytes seek="$offset_bytes" conv=fsync status=none ||
+        die 5 "写测试失败（内置存储写入异常）"
+    sync
+    dd if="$TARGET" of="$tmp/out.bin" bs=1M count="$size_mib" \
+        iflag=skip_bytes skip="$offset_bytes" status=none ||
+        die 5 "写测试回读失败"
+    if ! cmp -s "$tmp/in.bin" "$tmp/out.bin"; then
+        die 5 "写测试数据不一致，内置存储不稳定，已中止"
+    fi
+    rm -f "$tmp/in.bin" "$tmp/out.bin"
+    step_done "write-test"
+    log "写测试通过（${size_mib} MiB，位于 userdata 尾部待分配区）"
+}
+
+partition_disk() {
+    local before after b p name num
+    before="$WORKDIR/parts-before.txt"
+    after="$WORKDIR/parts-after.txt"
+
+    for b in $(part_nodes "$TARGET"); do
+        p=${b##*/}
+        num=$(cat "$b/partition" 2>/dev/null || true)
+        [ "$num" = "$USR_NUM" ] && continue
+        printf '%s %s %s\n' "$(part_name_of "/dev/$p")" \
+            "$(cat "$b/start" 2>/dev/null)" \
+            "$(cat "$b/size" 2>/dev/null)" >>"$before"
+    done
+    sort -o "$before" "$before" 2>/dev/null || true
+
+    step "partition"
+    local ratio usr_s usr_e esp_s esp_e data_s data_e
+    ratio=$(logical_sector_ratio "$TARGET")
+    usr_s=$(( USERDATA_START / ratio )); usr_e=$(( USERDATA_END / ratio ))
+    esp_s=$(( ESP_START / ratio ));      esp_e=$(( ESP_END / ratio ))
+    data_s=$(( DATA_START / ratio ));    data_e=$(( DATA_END / ratio ))
+    partition_fail() {
+        restore_gpt_backup
+        die 5 "$*"
+    }
+    sgdisk --delete="$USR_NUM" "$TARGET" >/dev/null || die 5 "删除 userdata 失败"
+    sgdisk --new="$USR_NUM":"$usr_s":"$usr_e" --typecode="$USR_NUM":0700 \
+        --change-name="$USR_NUM":userdata "$TARGET" >/dev/null ||
+        partition_fail "重建 userdata 失败，已恢复原 GPT"
+    sgdisk --new="$ESP_NUM":"$esp_s":"$esp_e" --typecode="$ESP_NUM":EF00 \
+        --change-name="$ESP_NUM":ESP "$TARGET" >/dev/null ||
+        partition_fail "创建 ESP 失败，已恢复原 GPT"
+    sgdisk --new="$DATA_NUM":"$data_s":"$data_e" --typecode="$DATA_NUM":8300 \
+        --change-name="$DATA_NUM":ARMDECK "$TARGET" >/dev/null ||
+        partition_fail "创建 ARMDECK 失败，已恢复原 GPT"
+    sgdisk --verify "$TARGET" >/dev/null 2>&1 ||
+        partition_fail "GPT 校验失败，已恢复原 GPT"
+    partprobe "$TARGET" 2>/dev/null || true
+    udevadm settle 2>/dev/null || true
+
+    ESP_DEV=$(part_path "$TARGET" "$ESP_NUM")
+    DATA_DEV=$(part_path "$TARGET" "$DATA_NUM")
+    SYS_DEV=""
+    for b in 1 2 3 4 5 6 7 8 9 10; do
+        [ -b "$ESP_DEV" ] && [ -b "$DATA_DEV" ] && break
+        sleep 1
+        partprobe "$TARGET" 2>/dev/null || true
+    done
+    [ -b "$ESP_DEV" ] || partition_fail "分区节点没有出现: $ESP_DEV"
+    [ -b "$DATA_DEV" ] || partition_fail "分区节点没有出现: $DATA_DEV"
+    [ "$(part_name_of "$(part_path "$TARGET" "$USR_NUM")")" = userdata ] ||
+        partition_fail "userdata GPT 名不正确"
+    [ "$(part_name_of "$ESP_DEV")" = ESP ] ||
+        partition_fail "$ESP_DEV GPT 名不是 ESP"
+    [ "$(part_name_of "$DATA_DEV")" = ARMDECK ] ||
+        partition_fail "$DATA_DEV GPT 名不是 ARMDECK"
+
+    for b in $(part_nodes "$TARGET"); do
+        p=${b##*/}
+        name=$(cat "$b/partition" 2>/dev/null || true)
+        case "$name" in
+            "$USR_NUM"|"$ESP_NUM"|"$DATA_NUM") continue ;;
+        esac
+        printf '%s %s %s\n' "$(part_name_of "/dev/$p")" \
+            "$(cat "$b/start" 2>/dev/null)" \
+            "$(cat "$b/size" 2>/dev/null)" >>"$after"
+    done
+    sort -o "$after" "$after" 2>/dev/null || true
+    if ! cmp -s "$before" "$after"; then
+        log "分区表校验失败，正在恢复 GPT"
+        restore_gpt_backup
+        die 5 "除 userdata 外的分区发生了变化，已恢复原 GPT"
+    fi
+    step_done "partition"
+    log "分区完成: userdata=p$USR_NUM ESP=$ESP_DEV ARMDECK=$DATA_DEV"
+}
+
+format_partitions() {
+    local fat_cmd
+    if need_cmd mkfs.vfat; then
+        fat_cmd=mkfs.vfat
+    elif need_cmd mkfs.fat; then
+        fat_cmd=mkfs.fat
+    else
+        die 5 "缺少 mkfs.vfat（dosfstools）"
+    fi
+
+    step "format"
+    "$fat_cmd" -F 32 -n ARMDECK_ESP "$ESP_DEV" >/dev/null 2>&1 ||
+        die 5 "格式化 ESP 失败"
+    mkfs.btrfs -L ARMDECK_DATA -f "$DATA_DEV" >/dev/null 2>&1 ||
+        die 5 "格式化 ARMDECK (btrfs) 失败"
+    step_done "format"
+    log "格式化完成"
+}
+
+create_subvols() {
+    local mnt="$WORKDIR/data"
+    do_mount "$DATA_DEV" "$mnt" -t btrfs
+    btrfs subvolume create "$mnt/@overlayA" >/dev/null ||
+        die 5 "创建 @overlayA 失败"
+    btrfs subvolume create "$mnt/@overlayB" >/dev/null ||
+        die 5 "创建 @overlayB 失败"
+    btrfs subvolume create "$mnt/@home" >/dev/null ||
+        die 5 "创建 @home 失败"
+    btrfs subvolume create "$mnt/@var" >/dev/null ||
+        die 5 "创建 @var 失败"
+    mkdir -p "$mnt/@overlayA/upper" "$mnt/@overlayA/work" \
+             "$mnt/@overlayB/upper" "$mnt/@overlayB/work" \
+             "$mnt/system"
+    log "btrfs 子卷：@overlayA @overlayB @home @var；根目录 system/"
+}
+
+populate_esp() {
+    local dst="$WORKDIR/esp/$BOOT_DIR" src="$BOOT_SOURCE_RESOLVED"
+    do_mount "$ESP_DEV" "$WORKDIR/esp" -t vfat
+    mkdir -p "$dst" || die 5 "无法创建 ESP 启动目录"
+    cp -f "$src/Image.gz" "$dst/Image.gz" || die 5 "复制 Image.gz 失败"
+    cp -f "$src/initramfs.gz" "$dst/initramfs.gz" || die 5 "复制 initramfs.gz 失败"
+    cp -f "$src/dtbs.img" "$dst/dtbs.img" || die 5 "复制 dtbs.img 失败"
+    [ -f "$src/title.txt" ] && cp -f "$src/title.txt" "$dst/title.txt" || true
+
+    local cmdline=""
+    [ -f "$src/cmdline.txt" ] && cmdline=$(cat "$src/cmdline.txt" 2>/dev/null || true)
+    [ -n "$cmdline" ] || cmdline="console=tty0 loglevel=8 ignore_loglevel clk_ignore_unused pd_ignore_unused fw_devlink=off panic=10"
+    # drop any previous root selector, then force internal
+    cmdline=$(printf '%s' "$cmdline" | sed -E 's/(^| )armdeck\.root=[^ ]*//g')
+    cmdline=$(printf '%s' "$cmdline" | sed -E 's/^ +| +$//g')
+    printf '%s armdeck.root=internal\n' "$cmdline" >"$dst/cmdline.txt" ||
+        die 5 "写入 cmdline.txt 失败"
+
+    sha256sum "$dst/Image.gz" "$dst/initramfs.gz" "$dst/dtbs.img" \
+        >"$dst/sha256.txt" 2>/dev/null || true
+    sync
+    log "ESP 已写入 $dst"
+}
+
+# 分块复制 + 进度事件。64 MiB 一块：3 GiB 的 ARMDECKSYS 约 48 次 dd，
+# 进度粒度约 2%，不会明显拖慢（skip/seek 都是 lseek）。
+copy_with_progress() { # <src> <dst> <step-id>
+    local src=$1 dst=$2 id=$3
+    local total chunk=67108864 off=0 pct last=-1
+    total=$(stat -c %s "$src" 2>/dev/null || echo 0)
+    [ "$total" -gt 0 ] || return 1
+    : > "$dst" || return 1
+    progress_emit "$id" 0 0 "$total"
+    while [ "$off" -lt "$total" ]; do
+        dd if="$src" of="$dst" bs="$chunk" skip=$((off / chunk)) \
+           seek=$((off / chunk)) count=1 conv=notrunc status=none || return 1
+        off=$((off + chunk))
+        [ "$off" -gt "$total" ] && off=$total
+        pct=$((off * 100 / total))
+        if [ "$pct" != "$last" ]; then
+            progress_emit "$id" "$pct" "$off" "$total"
+            last=$pct
+        fi
+    done
+    sync
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# install-time customization (overlay upper, no squashfs repack)
+# ---------------------------------------------------------------------------
+
+session_exists() {
+    local id="${1%.desktop}"
+    case "$id" in
+        ''|*[!A-Za-z0-9._-]*) return 1 ;;
+    esac
+    [ -f "/usr/share/wayland-sessions/$id.desktop" ] ||
+        [ -f "/usr/share/xsessions/$id.desktop" ]
+}
+
+want_customize() {
+    [ -n "$OPT_LOCALE" ] || [ -n "$OPT_TIMEZONE" ] || [ -n "$OPT_SESSION" ] ||
+        [ -n "$OPT_HOSTNAME" ] || [ "$OPT_AUTOLOGIN" = 1 ] || [ "$OPT_AUTOLOGIN" = 0 ]
+}
+
+validate_customize() {
+    if [ -n "$OPT_LOCALE" ]; then
+        case "$OPT_LOCALE" in
+            en_US.UTF-8|zh_CN.UTF-8) ;;
+            *) die 2 "镜像只带 en_US.UTF-8 / zh_CN.UTF-8（收到: ${OPT_LOCALE}）" ;;
+        esac
+    fi
+    if [ -n "$OPT_TIMEZONE" ]; then
+        printf '%s' "$OPT_TIMEZONE" |
+            grep -Eq '^[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+)*$' ||
+            die 2 "时区格式无效: ${OPT_TIMEZONE}（例: Asia/Shanghai）"
+        [ -e "/usr/share/zoneinfo/$OPT_TIMEZONE" ] ||
+            die 2 "时区不存在: ${OPT_TIMEZONE}"
+    fi
+    if [ -n "$OPT_SESSION" ]; then
+        case "$OPT_SESSION" in
+            *.desktop) ;;
+            *) OPT_SESSION="${OPT_SESSION}.desktop" ;;
+        esac
+        session_exists "$OPT_SESSION" ||
+            die 2 "会话不存在: ${OPT_SESSION}（可用会话位于 /usr/share/wayland-sessions 或 /usr/share/xsessions）"
+    fi
+    if [ -n "$OPT_HOSTNAME" ]; then
+        printf '%s' "$OPT_HOSTNAME" |
+            grep -Eq '^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$' ||
+            die 2 "主机名无效: $OPT_HOSTNAME"
+    fi
+    if [ "$OPT_AUTOLOGIN" = 1 ] && [ -z "$OPT_SESSION" ]; then
+        # 当前生产镜像的实际太极会话是 taiji-compositor.desktop。
+        OPT_SESSION=taiji-compositor.desktop
+        session_exists "$OPT_SESSION" ||
+            die 2 "默认自动登录会话不存在: ${OPT_SESSION}"
+    fi
+}
+
+# 只写 @var 的 SteamOS 风格 /etc overlay upper 下几个文件，ARMDECKSYS 本身原样拷贝。
+# Write /etc overrides into @var/lib/overlays/etc/upper (not root overlay @overlayA/upper).
+populate_customize() {
+    want_customize || return 0
+
+    local etc="$WORKDIR/data/@var/lib/overlays/etc/upper"
+    local n=0 session_id=""
+    [ -n "$OPT_SESSION" ] && session_id="${OPT_SESSION%.desktop}"
+
+    step "customize"
+    mkdir -p "$etc/sddm.conf.d" || die 5 "无法创建 overlay 配置目录"
+
+    if [ -n "$OPT_LOCALE" ]; then
+        printf 'LANG=%s\n' "$OPT_LOCALE" >"$etc/locale.conf" ||
+            die 5 "写入 locale.conf 失败"
+        n=$((n + 1))
+    fi
+    if [ -n "$OPT_TIMEZONE" ]; then
+        ln -sf "/usr/share/zoneinfo/$OPT_TIMEZONE" "$etc/localtime" ||
+            die 5 "写入 localtime 失败"
+        printf '%s\n' "$OPT_TIMEZONE" >"$etc/timezone" ||
+            die 5 "写入 timezone 失败"
+        n=$((n + 1))
+    fi
+    if [ -n "$OPT_HOSTNAME" ]; then
+        printf '%s\n' "$OPT_HOSTNAME" >"$etc/hostname" ||
+            die 5 "写入 hostname 失败"
+        n=$((n + 1))
+    fi
+    if [ -n "$OPT_SESSION" ] || [ "$OPT_AUTOLOGIN" = 1 ] || [ "$OPT_AUTOLOGIN" = 0 ]; then
+        # 05 排在 picker 的 10-armdeck-autologin.conf 之前，让 picker 选择优先。
+        # 05 sorts before picker's 10-armdeck-autologin.conf so picker wins.
+        {
+            printf '[Users]\n'
+            [ -n "$OPT_SESSION" ] && printf 'DefaultSession=%s.desktop\n' "$session_id"
+            printf 'RememberLastSession=false\n'
+            if [ "$OPT_AUTOLOGIN" = 1 ]; then
+                printf '\n[Autologin]\nUser=armdeck\nSession=%s\nRelogin=false\n' \
+                    "$session_id"
+            fi
+        } >"$etc/sddm.conf.d/05-install.conf" || die 5 "写入 sddm 会话配置失败"
+        rm -f "$etc/sddm.conf.d/40-install.conf"
+        if [ "$OPT_AUTOLOGIN" = 0 ]; then
+            # 高优先级文件真正关闭自动登录（覆盖 picker 的 10）。
+            {
+                if [ -n "$OPT_SESSION" ]; then
+                    printf '[Users]\nDefaultSession=%s.desktop\nRememberLastSession=false\n\n' "$session_id"
+                fi
+                printf '[Autologin]\nUser=\nSession=\nRelogin=false\n'
+            } >"$etc/sddm.conf.d/zz-install-no-autologin.conf" || die 5 "写入 sddm 关闭自动登录配置失败"
+        else
+            rm -f "$etc/sddm.conf.d/zz-install-no-autologin.conf"
+        fi
+        n=$((n + 1))
+    fi
+
+    sync
+    log "个性化配置已写入 @var/lib/overlays/etc/upper（$n 项）：ARMDECKSYS 未改动"
+    jmsg customize locale "${OPT_LOCALE:-keep}" timezone "${OPT_TIMEZONE:-keep}" \
+        session "${OPT_SESSION:-keep}" hostname "${OPT_HOSTNAME:-keep}" \
+        autologin "${OPT_AUTOLOGIN:-keep}"
+    step_done "customize"
+}
+
+populate_system() {
+    local mnt="$WORKDIR/data"
+    local dst="$mnt/system/ARMDECKSYS.A"
+    mkdir -p "$mnt/system"
+    step "copy-system"
+    log "复制 ARMDECKSYS ($(bytes_to_mib "$SYSTEM_IMAGE_BYTES") MiB) -> system/ARMDECKSYS.A..."
+    copy_with_progress "$SYSTEM_IMAGE_RESOLVED" "$dst" "copy-system" ||
+        die 5 "复制 ARMDECKSYS 失败"
+    sync
+    if [ "$VERIFY_SHA" = 1 ]; then
+        local a b
+        a=$(sha256sum "$SYSTEM_IMAGE_RESOLVED" | awk '{print $1}')
+        b=$(sha256sum "$dst" | awk '{print $1}')
+        [ "$a" = "$b" ] || die 6 "ARMDECKSYS sha256 不一致"
+    fi
+    step_done "copy-system"
+}
+
+populate_data() {
+    local mnt="$WORKDIR/data"
+
+    if [ "$CLONE_OVERLAY" = 1 ]; then
+        step "clone-overlay"
+        log "从 SD 复制系统层配置（可能包含本机配置，请确认）"
+        mkdir -p "$WORKDIR/sd_overlay"
+        mounted_ov=0
+        for sub in @overlayA @overlayB; do
+            if mount -t btrfs -o "ro,subvol=$sub" "$SD_DATA" "$WORKDIR/sd_overlay" 2>/dev/null; then
+                MOUNTS+=("$WORKDIR/sd_overlay")
+                mounted_ov=1
+                break
+            fi
+        done
+        if [ "$mounted_ov" = 1 ] && [ -d "$WORKDIR/sd_overlay/upper" ]; then
+            mkdir -p "$mnt/@overlayA/upper"
+            cp -a "$WORKDIR/sd_overlay/upper/." "$mnt/@overlayA/upper/" ||
+                die 5 "复制 overlay upper 失败"
+            # 旧 SD 镜像若把 /etc 存在外层 upper，迁移到 @var 的 /etc overlay upper。
+            if [ -d "$mnt/@overlayA/upper/etc" ]; then
+                mkdir -p "$mnt/@var/lib/overlays/etc/upper"
+                cp -a "$mnt/@overlayA/upper/etc/." "$mnt/@var/lib/overlays/etc/upper/" ||
+                    die 5 "迁移 overlay /etc 失败"
+                rm -rf "$mnt/@overlayA/upper/etc"
+            fi
+        fi
+        step_done "clone-overlay"
+    fi
+
+    if [ "$COPY_HOME" = 1 ]; then
+        step "copy-home"
+        log "从 SD 复制 @home"
+        do_mount "$SD_DATA" "$WORKDIR/sd_home" -t btrfs -o ro,subvol=@home
+        cp -a "$WORKDIR/sd_home/." "$mnt/@home/" || die 5 "复制 @home 失败"
+        step_done "copy-home"
+    elif [ -d /usr/share/armdeck/home-seed ]; then
+        step "seed-home"
+        log "从 /usr/share/armdeck/home-seed 播种 @home"
+        cp -a /usr/share/armdeck/home-seed/. "$mnt/@home/" ||
+            die 5 "播种 @home 失败"
+        step_done "seed-home"
+    else
+        log "未找到 /usr/share/armdeck/home-seed，@home 将保持为空"
+    fi
+
+    # /etc overrides 写入 @var 的 /etc overlay upper（SteamOS 风格），
+    # 避免放到外层 @overlayA/upper 后在默认 RO 下造成嵌套 overlay EROFS。
+    local etc_upper="$mnt/@var/lib/overlays/etc/upper"
+    local unitdir="$etc_upper/systemd/system"
+    mkdir -p "$unitdir" "$mnt/@var/lib/armdeck"
+    # 清理旧安装器遗留的高优先级自动登录覆盖。
+    rm -f "$etc_upper/sddm.conf.d/40-install.conf"
+    cat >"$etc_upper/fstab" <<EOF
+tmpfs /tmp tmpfs defaults,nosuid,nodev 0 0
+LABEL=ARMDECK_DATA /home btrfs subvol=@home,compress=zstd,noatime,nofail,noauto 0 0
+LABEL=ARMDECK_DATA /var btrfs subvol=@var,compress=zstd,noatime,nofail,noauto 0 0
+EOF
+    mkdir -p "$etc_upper/systemd/system/power-profiles-daemon.service.d"
+    printf '[Service]\nPrivateUsers=no\n' \
+        >"$etc_upper/systemd/system/power-profiles-daemon.service.d/10-privateusers.conf"
+
+    mkdir -p "$etc_upper/udev/rules.d"
+    [ -e "$etc_upper/udev/rules.d/50-armdeck-skip-emmc-blkid.rules" ] || \
+        mknod "$etc_upper/udev/rules.d/50-armdeck-skip-emmc-blkid.rules" c 0 0 2>/dev/null || true
+
+    ln -sf /dev/null "$unitdir/armdeck-data-init.service"
+    ln -sf /dev/null "$unitdir/armdeck-growroot.service"
+    : >"$mnt/@var/lib/armdeck/data-init.done"
+    sync
+    log "内部 /home、/var 由 initramfs 挂载 @home/@var（btrfs label ARMDECK_DATA）"
+}
+
+verify_install() {
+    local ok=0
+    step "verify"
+    do_mount "$ESP_DEV" "$WORKDIR/verify-esp" -t vfat -o ro
+    for f in Image.gz initramfs.gz dtbs.img cmdline.txt; do
+        [ -f "$WORKDIR/verify-esp/$BOOT_DIR/$f" ] || { log "缺少 ESP 文件 $f"; ok=1; }
+    done
+    grep -q 'armdeck.root=internal' "$WORKDIR/verify-esp/$BOOT_DIR/cmdline.txt" ||
+        { log "cmdline.txt 缺少 armdeck.root=internal"; ok=1; }
+    do_umount "$WORKDIR/verify-esp"
+
+    do_mount "$DATA_DEV" "$WORKDIR/verify-data" -t btrfs -o ro,subvolid=5
+    [ -f "$WORKDIR/verify-data/system/ARMDECKSYS.A" ] || { log "缺少 system/ARMDECKSYS.A"; ok=1; }
+    [ -d "$WORKDIR/verify-data/@overlayA/upper" ] || { log "缺少 @overlayA"; ok=1; }
+    [ -d "$WORKDIR/verify-data/@overlayB" ] || { log "缺少 @overlayB"; ok=1; }
+    [ -d "$WORKDIR/verify-data/@home" ] || { log "缺少 @home"; ok=1; }
+    [ -d "$WORKDIR/verify-data/@var" ] || { log "缺少 @var"; ok=1; }
+    [ ! -e "$WORKDIR/verify-data/@overlayA/upper/etc" ] ||
+        { log "@overlayA/upper 残留 /etc，应写入 @var /etc overlay"; ok=1; }
+    [ -L "$WORKDIR/verify-data/@var/lib/overlays/etc/upper/systemd/system/armdeck-data-init.service" ] ||
+        { log "缺少 data-init mask"; ok=1; }
+    grep -q 'LABEL=ARMDECK_DATA' "$WORKDIR/verify-data/@var/lib/overlays/etc/upper/fstab" ||
+        { log "fstab 没有数据分区引用"; ok=1; }
+
+    local upper="$WORKDIR/verify-data/@var/lib/overlays/etc/upper"
+    if [ -n "$OPT_LOCALE" ]; then
+        grep -q "^LANG=$OPT_LOCALE$" "$upper/locale.conf" 2>/dev/null ||
+            { log "locale.conf 缺少 LANG=$OPT_LOCALE"; ok=1; }
+    fi
+    if [ -n "$OPT_TIMEZONE" ]; then
+        [ "$(readlink "$upper/localtime" 2>/dev/null)" = "/usr/share/zoneinfo/$OPT_TIMEZONE" ] ||
+            { log "localtime 未指向 $OPT_TIMEZONE"; ok=1; }
+    fi
+    if [ -n "$OPT_HOSTNAME" ]; then
+        grep -qx "$OPT_HOSTNAME" "$upper/hostname" 2>/dev/null ||
+            { log "hostname 不匹配"; ok=1; }
+    fi
+    if [ -n "$OPT_SESSION" ]; then
+        local session_file="${OPT_SESSION%.desktop}.desktop"
+        local sddm_cfg="$upper/sddm.conf.d/05-install.conf"
+        [ "$OPT_AUTOLOGIN" = 0 ] && sddm_cfg="$upper/sddm.conf.d/zz-install-no-autologin.conf"
+        grep -q "^DefaultSession=$session_file$" "$sddm_cfg" 2>/dev/null ||
+            { log "DefaultSession 不匹配"; ok=1; }
+    fi
+    if [ "$OPT_AUTOLOGIN" = 0 ]; then
+        grep -q '^User=$' "$upper/sddm.conf.d/zz-install-no-autologin.conf" 2>/dev/null ||
+            { log "关闭自动登录配置缺失"; ok=1; }
+    fi
+    [ ! -e "$upper/sddm.conf.d/40-install.conf" ] ||
+        { log "残留旧的 40-install.conf 会覆盖 picker 选择"; ok=1; }
+    do_umount "$WORKDIR/verify-data"
+
+    if [ "$ok" != 0 ]; then
+        die 6 "安装校验失败"
+    fi
+    if [ "$JSON" = 1 ]; then
+        printf '{"event":"verify","ok":true,"esp":"%s","data":"%s","rootfs":"%s"}\n' \
+            "$(json_escape "$ESP_DEV")" "$(json_escape "$DATA_DEV")" \
+            "$(json_escape "$DATA_DEV/system/ARMDECKSYS.A")"
+    fi
+    step_done "verify"
+    log "安装校验通过"
+}
+
+# ---------------------------------------------------------------------------
+# install
+# ---------------------------------------------------------------------------
+cmd_install() {
+    need_root
+    validate_customize
+    WORKDIR=$(mktemp -d /tmp/armdeck-install.XXXXXX) || die 5 "mktemp 失败"
+    LOG_FILE=${LOG_FILE:-/var/log/armdeck-install.log}
+    mkdir -p "${LOG_FILE%/*}" 2>/dev/null || true
+
+    if [ "$RESUME" = 1 ]; then
+        prepare_target 0
+        ESP_DEV=$(part_by_any "$TARGET" ESP || true)
+        DATA_DEV=$(part_by_name ARMDECK "$TARGET" || true)
+        [ -n "$ESP_DEV" ] && [ -n "$DATA_DEV" ] ||
+            die 3 "resume 需要已存在的 ESP / ARMDECK 分区"
+        ESP_NUM=$(part_num "$ESP_DEV")
+        DATA_NUM=$(part_num "$DATA_DEV")
+        SYS_DEV=""; SYS_NUM=""
+        prepare_sd_source
+        log "resume：跳过分区，直接从格式化继续"
+    else
+        prepare_target
+        prepare_sd_source
+        if part_by_any "$TARGET" ESP >/dev/null 2>&1; then
+            die 3 "检测到已安装内置 Linux；升级内核请用 update-boot，重装请先恢复原 GPT（或使用 --resume 仅重做文件系统）"
+        fi
+    fi
+    compute_constraints
+
+    local tools
+    tools=$(missing_tools)
+    [ -z "$tools" ] || die 3 "缺少工具: $tools"
+
+    # size selection: dry-run never prompts, standalone install does.
+    if [ "$RESUME" = 1 ]; then
+        : # layout is already on disk; no size prompt
+    elif [ "$DRY_RUN" = 1 ]; then
+        resolve_sizes
+    elif [ "$ASSUME_YES" = 0 ] && [ -t 0 ]; then
+        local free_bytes max_data
+        free_bytes=$(sectors_to_bytes "$(( TAIL_END - P49_START + 1 ))")
+        ESP_BYTES=$(prompt_size "ESP 分区大小 (512M/1G)" "$ESP_SIZE" \
+            "$MIN_ESP_BYTES" "$free_bytes") || exit 4
+        free_bytes=$(( free_bytes - ESP_BYTES ))
+        max_data=$(( free_bytes - MIN_USERDATA_BYTES ))
+        [ "$max_data" -ge "$MIN_DATA_BYTES" ] ||
+            die 3 "留给 ARMDECK 的空间不足（userdata 至少保留 $(bytes_to_mib "$MIN_USERDATA_BYTES") MiB）"
+        DATA_BYTES=$(prompt_size "ARMDECK 分区大小 (16G，包含 rootfs A/B 与数据)" "$DATA_SIZE" \
+            "$MIN_DATA_BYTES" "$max_data") || exit 4
+    else
+        [ "$ASSUME_YES" = 1 ] || die 4 "非交互模式需要 --yes"
+        resolve_sizes
+    fi
+    if [ "$RESUME" = 0 ]; then
+        compute_layout
+        print_layout
+    else
+        log "resume: $ESP_DEV / $DATA_DEV"
+    fi
+
+    if [ "$DRY_RUN" = 1 ]; then
+        log "dry-run：不写入任何内容"
+        jmsg done code 0
+        return 0
+    fi
+
+    # confirmation
+    if [ "$ASSUME_YES" = 0 ]; then
+        local ans
+        printf '\n将把 %s 的 userdata(p%s) 缩小到前部，并清空其后空间用于安装。输入 YES 继续: ' \
+            "$TARGET" "$USR_NUM" >&2
+        read -r ans || die 4 "没有确认"
+        [ "$ans" = YES ] || die 4 "已取消"
+    else
+        [ -n "$CONFIRM_WIPE" ] || die 4 "非交互模式需要 --confirm-wipe <serial>"
+        case "$CONFIRM_WIPE" in
+            "$TARGET_SERIAL"|"ERASE"|erase|Erase) ;;
+            *) die 4 "确认串不匹配（当前 serial=${TARGET_SERIAL}）" ;;
+        esac
+    fi
+
+    jmsg install target "$TARGET" esp_size "$ESP_SIZE" data_size "$DATA_SIZE"
+
+    if [ "$RESUME" = 0 ]; then
+        cleanup_stale_gpt_entries "$TARGET"
+        backup_gpt
+        write_test
+        partition_disk
+    else
+        # still keep a copy of the current (already new) GPT
+        backup_gpt
+    fi
+    format_partitions
+    create_subvols
+    populate_esp
+    populate_system
+    populate_data
+    populate_customize
+    sync
+
+    do_umount "$WORKDIR/data" 2>/dev/null || true
+    do_umount "$WORKDIR/esp" 2>/dev/null || true
+
+    verify_install
+
+    log "安装完成。重启后在启动菜单选择内部 ESP 条目（ARMDECK）。"
+    log "GPT 备份: $BACKUP_DIR/gpt.bin"
+    jmsg done code 0 backup "$BACKUP_DIR"
+}
+
+# ---------------------------------------------------------------------------
+# interactive helpers
+# ---------------------------------------------------------------------------
+prompt_size() {
+    local label=$1 default=$2 min=$3 max=$4 ans bytes
+    while :; do
+        printf '%s [%s]: ' "$label" "$default" >&2
+        read -r ans || return 1
+        [ -n "$ans" ] || ans=$default
+        bytes=$(parse_size "$ans") || { echo "无效大小" >&2; continue; }
+        if [ "$bytes" -lt "$min" ]; then
+            echo "太小，最小 $(bytes_to_mib "$min") MiB" >&2
+            continue
+        fi
+        if [ "$bytes" -gt "$max" ]; then
+            echo "超过可用空间 $(bytes_to_mib "$max") MiB" >&2
+            continue
+        fi
+        printf '%s\n' "$bytes"
+        return 0
+    done
+}
+
+# ---------------------------------------------------------------------------
+# update-boot / rollback
+# ---------------------------------------------------------------------------
+cmd_update_boot() {
+    need_root
+    local esp=${ESP_DEV:-}
+    local src=${BOOT_SOURCE:-}
+    local root_mode=internal
+    WORKDIR=$(mktemp -d /tmp/armdeck-boot.XXXXXX) || die 5 "mktemp 失败"
+
+    # parse options were already applied; BOOT_SOURCE may be a dir
+    [ -n "$esp" ] || esp=$(part_by_any "$(detect_target)" ESP || true)
+    [ -n "$esp" ] || die 3 "找不到内置 ESP，请用 --esp 指定"
+    [ -d "$src" ] || die 3 "找不到启动文件目录: $src"
+    for f in Image.gz initramfs.gz dtbs.img; do
+        [ -f "$src/$f" ] || die 3 "缺少 $src/$f"
+    done
+
+    do_mount "$esp" "$WORKDIR/esp" -t vfat
+    local dst="$WORKDIR/esp/$BOOT_DIR"
+    local new="$WORKDIR/esp/$BOOT_DIR.new"
+    rm -rf "$new"
+    mkdir -p "$new"
+    cp -f "$src/Image.gz" "$new/Image.gz" || die 5 "复制失败"
+    cp -f "$src/initramfs.gz" "$new/initramfs.gz" || die 5 "复制失败"
+    cp -f "$src/dtbs.img" "$new/dtbs.img" || die 5 "复制失败"
+    [ -f "$src/title.txt" ] && cp -f "$src/title.txt" "$new/title.txt" || true
+
+    local cmdline=""
+    [ -f "$src/cmdline.txt" ] && cmdline=$(cat "$src/cmdline.txt" 2>/dev/null || true)
+    [ -n "$cmdline" ] || cmdline="console=tty0 loglevel=8 ignore_loglevel clk_ignore_unused pd_ignore_unused fw_devlink=off panic=10"
+    if [ "$root_mode" != keep ]; then
+        cmdline=$(printf '%s' "$cmdline" |
+            sed -E 's/(^| )armdeck\.root=[^ ]*//g')
+        cmdline=$(printf '%s' "$cmdline" | sed -E 's/^ +| +$//g')
+        printf '%s armdeck.root=%s\n' "$cmdline" "$root_mode" >"$new/cmdline.txt"
+    fi
+    sha256sum "$new/Image.gz" "$new/initramfs.gz" "$new/dtbs.img" \
+        >"$new/sha256.txt" 2>/dev/null || true
+    sync
+
+    if [ -d "$dst" ]; then
+        if [ "$KEEP_PREV" = 1 ]; then
+            rm -rf "${dst}.prev"
+            mv "$dst" "${dst}.prev" || die 5 "无法保留上一版"
+        else
+            rm -rf "$dst"
+        fi
+    fi
+    mv "$new" "$dst" || die 5 "切换启动目录失败"
+    sync
+    log "启动文件已更新: $esp/$BOOT_DIR"
+    jmsg done code 0
+}
+
+cmd_rollback() {
+    need_root
+    local esp=${ESP_DEV:-}
+    WORKDIR=$(mktemp -d /tmp/armdeck-boot.XXXXXX) || die 5 "mktemp 失败"
+    [ -n "$esp" ] || esp=$(part_by_any "$(detect_target)" ESP || true)
+    [ -n "$esp" ] || die 3 "找不到内置 ESP，请用 --esp 指定"
+    do_mount "$esp" "$WORKDIR/esp" -t vfat
+    local dst="$WORKDIR/esp/$BOOT_DIR"
+    [ -d "${dst}.prev" ] || die 3 "没有可回滚的 ${BOOT_DIR}.prev"
+    rm -rf "${dst}.failed"
+    [ -d "$dst" ] && mv "$dst" "${dst}.failed" || true
+    mv "${dst}.prev" "$dst" || die 5 "回滚失败"
+    sync
+    log "已回滚到上一版启动文件"
+    jmsg done code 0
+}
+
+# ---------------------------------------------------------------------------
+# arg parsing
+# ---------------------------------------------------------------------------
+usage() {
+    cat <<EOF
+$PROG $VERSION - ArmDeck 内置存储安装器
+
+用法:
+  $PROG disks   [--json]
+  $PROG probe   [--json] [--target DEV]
+  $PROG plan    [--json] [--target DEV] [--esp-size 512M] [--data-size 16G]
+  $PROG install [--yes] [--json-events] [选项]
+  $PROG verify  [--json] [--target DEV]
+  $PROG update-boot --esp DEV --source DIR [选项]
+  $PROG rollback    --esp DEV [选项]
+
+选项:
+  --target DEV         目标整盘（/dev/mmcblk0、/dev/sda、/dev/nvme0n1…；
+                       默认自动识别“带 userdata 的非可移除盘”）
+  --allow-removable    允许写入可移除介质（SD/USB），默认拒绝
+  --esp-size SIZE      ESP 大小，默认 512M
+  --system-size SIZE   已废弃，仅为旧 GUI 兼容保留并忽略
+  --data-size SIZE     ARMDECK(btrfs) 大小，默认 16G（含 rootfs A/B 与数据）
+  --boot-dir NAME      ESP 内目录名，默认 ARMDECK
+  --boot-source DIR    启动文件来源目录
+  --system-image FILE  ARMDECKSYS 路径
+  --copy-home[=BOOL]   复制 SD 的 /home，默认 false
+  --clone-overlay[=BOOL] 复制 SD 的 @overlayA/upper，默认 false
+  --keep-prev[=BOOL]   更新时保留上一版，默认 true
+  --esp DEV            update-boot/rollback 的 ESP 分区
+  --source DIR         update-boot 的启动文件目录
+  --yes                非交互确认
+  --confirm-wipe TOK   目标盘 serial 或 ERASE，非交互模式必需
+  --locale LANG        系统语言：zh_CN.UTF-8 / en_US.UTF-8（默认保持镜像）
+  --timezone TZ        时区：Asia/Shanghai、UTC…（默认保持镜像）
+  --session NAME       默认桌面会话：taiji-compositor.desktop（默认保持镜像）
+  --hostname NAME      主机名（默认保持镜像）
+  --autologin[=BOOL]   自动登录 armdeck 用户（需要 --session，默认会话已够）
+  --dry-run            只打印计划
+  --json               输出 JSON（disks/probe/plan/verify）
+  --json-events        逐行 JSON 事件
+  --log FILE           日志文件
+  --no-verify-sha      跳过 ARMDECKSYS sha256 校验
+  --resume             分区已就绪时从格式化继续（跳过写测试/分区）
+  -h, --help
+EOF
+}
+
+parse_bool() {
+    case "${1:-}" in
+        1|true|yes|on) echo 1 ;;
+        0|false|no|off) echo 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+parse_opts() {
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --target) TARGET=${2:?}; shift 2 ;;
+            --target=*) TARGET=${1#*=}; shift ;;
+            --allow-removable) ALLOW_REMOVABLE=1; shift ;;
+            --locale) OPT_LOCALE=${2:?}; shift 2 ;;
+            --locale=*) OPT_LOCALE=${1#*=}; shift ;;
+            --timezone) OPT_TIMEZONE=${2:?}; shift 2 ;;
+            --timezone=*) OPT_TIMEZONE=${1#*=}; shift ;;
+            --session) OPT_SESSION=${2:?}; shift 2 ;;
+            --session=*) OPT_SESSION=${1#*=}; shift ;;
+            --hostname) OPT_HOSTNAME=${2:?}; shift 2 ;;
+            --hostname=*) OPT_HOSTNAME=${1#*=}; shift ;;
+            --autologin) OPT_AUTOLOGIN=1; shift ;;
+            --autologin=*) OPT_AUTOLOGIN=$(parse_bool "${1#*=}") || die 2 "布尔值无效"; shift ;;
+            --no-autologin) OPT_AUTOLOGIN=0; shift ;;
+            --esp-size) ESP_SIZE=${2:?}; shift 2 ;;
+            --esp-size=*) ESP_SIZE=${1#*=}; shift ;;
+            --system-size) SYSTEM_SIZE=${2:?}; shift 2 ;;
+            --system-size=*) SYSTEM_SIZE=${1#*=}; shift ;;
+            --data-size) DATA_SIZE=${2:?}; shift 2 ;;
+            --data-size=*) DATA_SIZE=${1#*=}; shift ;;
+            --boot-dir) BOOT_DIR=${2:?}; shift 2 ;;
+            --boot-dir=*) BOOT_DIR=${1#*=}; shift ;;
+            --boot-source) BOOT_SOURCE=${2:?}; shift 2 ;;
+            --boot-source=*) BOOT_SOURCE=${1#*=}; shift ;;
+            --system-image) SYSTEM_IMAGE=${2:?}; shift 2 ;;
+            --system-image=*) SYSTEM_IMAGE=${1#*=}; shift ;;
+            --copy-home) COPY_HOME=1; shift ;;
+            --copy-home=*) COPY_HOME=$(parse_bool "${1#*=}") || die 2 "布尔值无效"; shift ;;
+            --no-copy-home) COPY_HOME=0; shift ;;
+            --clone-overlay) CLONE_OVERLAY=1; shift ;;
+            --clone-overlay=*) CLONE_OVERLAY=$(parse_bool "${1#*=}") || die 2 "布尔值无效"; shift ;;
+            --no-clone-overlay) CLONE_OVERLAY=0; shift ;;
+            --keep-prev) KEEP_PREV=1; shift ;;
+            --keep-prev=*) KEEP_PREV=$(parse_bool "${1#*=}") || die 2 "布尔值无效"; shift ;;
+            --no-keep-prev) KEEP_PREV=0; shift ;;
+            --esp) ESP_DEV=${2:?}; shift 2 ;;
+            --esp=*) ESP_DEV=${1#*=}; shift ;;
+            --source) BOOT_SOURCE=${2:?}; shift 2 ;;
+            --source=*) BOOT_SOURCE=${1#*=}; shift ;;
+            --yes) ASSUME_YES=1; shift ;;
+            --confirm-wipe) CONFIRM_WIPE=${2:?}; shift 2 ;;
+            --confirm-wipe=*) CONFIRM_WIPE=${1#*=}; shift ;;
+            --dry-run) DRY_RUN=1; shift ;;
+            --json) JSON=1; shift ;;
+            --json-events) JSON_EVENTS=1; shift ;;
+            --log) LOG_FILE=${2:?}; shift 2 ;;
+            --log=*) LOG_FILE=${1#*=}; shift ;;
+            --no-verify-sha) VERIFY_SHA=0; shift ;;
+            --resume|--skip-partition) RESUME=1; shift ;;
+            -h|--help) usage; exit 0 ;;
+            *) die 2 "未知参数: $1" ;;
+        esac
+    done
+}
+
+main() {
+    local cmd=${1:-}
+    [ $# -gt 0 ] && shift
+    case "$cmd" in
+        disks)       parse_opts "$@"; cmd_disks ;;
+        probe)       parse_opts "$@"; cmd_probe ;;
+        plan)        parse_opts "$@"; cmd_plan ;;
+        install)     parse_opts "$@"; cmd_install ;;
+        verify)      parse_opts "$@"; cmd_verify ;;
+        update-boot) parse_opts "$@"; cmd_update_boot ;;
+        rollback)    parse_opts "$@"; cmd_rollback ;;
+        ''|-h|--help) usage ;;
+        *) usage >&2; exit 2 ;;
+    esac
+}
+
+cmd_disks() {
+    local d id bus rem ud installed isroot ismnt warn out="" default=""
+    default=$(detect_target || true)
+    while read -r d; do
+        [ -n "$d" ] || continue
+        id=${d##*/}
+        bus=$(disk_bus "$d")
+        rem=$(cat "/sys/block/$id/removable" 2>/dev/null || echo 0)
+        ud=$(part_by_name userdata "$d" || true)
+        installed=false
+        part_by_any "$d" ESP >/dev/null 2>&1 && installed=true
+        isroot=false
+        disk_holds_running_root "$d" && isroot=true
+        ismnt=false
+        disk_mounted "$d" && ismnt=true
+        warn=""
+        [ "$isroot" = true ] && warn="${warn}root-disk "
+        [ "$ismnt" = true ] && warn="${warn}mounted "
+        [ "$rem" = 1 ] && warn="${warn}removable "
+        [ -z "$ud" ] && warn="${warn}no-userdata "
+
+        if [ "$JSON" = 1 ]; then
+            [ -n "$out" ] && out="${out},"
+            out="${out}$(printf '{"path":"%s","bus":"%s","model":"%s","serial":"%s","size_bytes":%s,"removable":%s,"mounted":%s,"is_root":%s,"has_userdata":%s,"userdata":"%s","installed":%s,"recommended":%s,"warnings":"%s"}' \
+                "$(json_escape "$d")" "$bus" \
+                "$(json_escape "$(disk_model "$d")")" \
+                "$(json_escape "$(cid_serial "$d")")" \
+                "$(disk_size_bytes "$d" 2>/dev/null || echo 0)" \
+                "$([ "$rem" = 1 ] && echo true || echo false)" \
+                "$ismnt" "$isroot" \
+                "$([ -n "$ud" ] && echo true || echo false)" \
+                "$(json_escape "$ud")" "$installed" \
+                "$([ "$d" = "$default" ] && echo true || echo false)" \
+                "$(json_escape "${warn% }")")"
+        else
+            printf '%s  %-5s %8s MiB  userdata=%-14s %s%s\n' \
+                "$d" "$bus" \
+                "$(bytes_to_mib "$(disk_size_bytes "$d" 2>/dev/null || echo 0)")" \
+                "${ud:--}" "$(disk_model "$d")" \
+                "${warn:+  [$warn]}"
+        fi
+    done <<EOF
+$(iter_disks)
+EOF
+
+    if [ "$JSON" = 1 ]; then
+        printf '{"disks":[%s],"target_default":"%s"}\n' "$out" "$(json_escape "$default")"
+    else
+        printf '\n默认目标: %s\n' "${default:-无（用 --target 指定）}"
+    fi
+}
+
+cmd_verify() {
+    need_root
+    WORKDIR=$(mktemp -d /tmp/armdeck-verify.XXXXXX) || die 5 "mktemp 失败"
+    prepare_target 0
+    ESP_DEV=$(part_by_any "$TARGET" ESP || true)
+    DATA_DEV=$(part_by_name ARMDECK "$TARGET" || true)
+    if [ -z "$ESP_DEV" ]; then
+        ESP_NUM=$(part_num_by_name ESP "$TARGET" || true)
+        [ -n "$ESP_NUM" ] || ESP_NUM=$(part_num_by_name ESP "$TARGET" || true)
+        [ -n "$ESP_NUM" ] && ESP_DEV=$(part_path "$TARGET" "$ESP_NUM")
+    fi
+    [ -b "$ESP_DEV" ] || die 3 "没有 ESP 分区"
+    [ -b "$DATA_DEV" ] || die 3 "没有 ARMDECK 分区"
+    SYS_DEV=""
+    verify_install
+}
+
+main "$@"

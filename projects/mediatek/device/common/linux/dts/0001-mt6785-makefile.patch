@@ -1,0 +1,15 @@
+diff --git a/arch/arm64/boot/dts/mediatek/Makefile b/arch/arm64/boot/dts/mediatek/Makefile
+index a86fb31..db1f5c1 100644
+--- a/arch/arm64/boot/dts/mediatek/Makefile
++++ b/arch/arm64/boot/dts/mediatek/Makefile
+@@ -2,6 +2,10 @@
+ dtb-$(CONFIG_ARCH_MEDIATEK) += mt2712-evb.dtb
+ dtb-$(CONFIG_ARCH_MEDIATEK) += mt6755-evb.dtb
+ dtb-$(CONFIG_ARCH_MEDIATEK) += mt6779-evb.dtb
++dtb-$(CONFIG_ARCH_MEDIATEK) += mt6785-ayaneo-pocketair-mini.dtb
++dtb-$(CONFIG_ARCH_MEDIATEK) += mt6785-kpa-pocket-advance.dtb
++DTC_FLAGS_mt6785-kpa-pocket-advance := -@
++DTC_FLAGS_mt6785-ayaneo-pocketair-mini := -@
+ dtb-$(CONFIG_ARCH_MEDIATEK) += mt6795-evb.dtb
+ dtb-$(CONFIG_ARCH_MEDIATEK) += mt6795-sony-xperia-m5.dtb
+ dtb-$(CONFIG_ARCH_MEDIATEK) += mt6797-evb.dtb

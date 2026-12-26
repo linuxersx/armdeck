@@ -1,0 +1,94 @@
+#!/bin/sh
+# Auto-detect the panel orientation and keep the logical output landscape.
+#
+# Source of truth: the panel node's DT "rotation" property (the same value the
+# panel driver feeds into DRM's panel orientation).  There is deliberately no
+# per-machine table: KPA=90, Air Mini=0, Odin2=90, Odin2 Portal=270,
+# Odin3=90, Odin3 Portal=270 are all read from the DTB.
+set -u
+
+DT=/sys/firmware/devicetree/base
+
+# Connected DRM connector name (e.g. DSI-1), never hardcode it.
+conn=""
+for d in /sys/class/drm/card*-*; do
+    [ -e "$d/status" ] || continue
+    [ "$(cat "$d/status" 2>/dev/null)" = "connected" ] || continue
+    n=${d##*/}
+    n=${n#*-}
+    [ -n "$n" ] && { conn="$n"; break; }
+done
+[ -n "$conn" ] || conn=DSI-1
+
+deg=""
+rot=""
+for f in $(find "$DT" -name rotation -print 2>/dev/null); do
+    case "$f" in
+        *panel*|*dsi*) rot="$f"; break ;;
+    esac
+done
+[ -n "$rot" ] || rot=$(find "$DT" -name rotation -print -quit 2>/dev/null)
+if [ -n "$rot" ]; then
+    # DT u32 is big-endian; od prints bytes in order.
+    hex=$(od -An -tx1 "$rot" 2>/dev/null | tr -d ' \n')
+    case "$hex" in
+        00000000) deg=0 ;;
+        0000005a) deg=90 ;;
+        000000b4) deg=180 ;;
+        0000010e) deg=270 ;;
+    esac
+fi
+
+if [ -z "$deg" ]; then
+    mode=$(head -n1 "/sys/class/drm/card0-$conn/modes" 2>/dev/null)
+    w=${mode%x*}
+    h=${mode#*x}
+    if [ -n "$w" ] && [ -n "$h" ] && [ "$h" -gt "$w" ] 2>/dev/null; then
+        deg=90
+    else
+        deg=0
+    fi
+    echo "armdeck-output-rotation: no DT rotation, native mode '$mode' -> $deg" >&2
+fi
+
+case "$deg" in
+    90)  sway=90;     weston=rotate-270 ;;
+    180) sway=180;    weston=rotate-180 ;;
+    270) sway=270;    weston=rotate-90 ;;
+    *)   sway=normal; weston=normal ;;
+esac
+echo "armdeck-output-rotation: connector=$conn rotation=$deg (sway=$sway weston=$weston)" >&2
+
+# ---- weston (SDDM greeter) ----
+if [ "${1:-}" = "--weston" ]; then
+    conf="${WESTON_CONF:-/etc/xdg/weston/weston.ini}"
+    [ -f "$conf" ] || exit 0
+    if grep -q '^\[output\]' "$conf"; then
+        if grep -q '^name=' "$conf"; then
+            sed -i "s/^name=.*/name=$conn/" "$conf"
+        else
+            sed -i "/^\[output\]/a name=$conn" "$conf"
+        fi
+        if grep -q '^transform=' "$conf"; then
+            sed -i "s/^transform=.*/transform=$weston/" "$conf"
+        else
+            sed -i "/^\[output\]/a transform=$weston" "$conf"
+        fi
+    else
+        printf '\n[output]\nname=%s\ntransform=%s\n' "$conn" "$weston" >> "$conf"
+    fi
+    exit 0
+fi
+
+# ---- sway session ----
+[ -n "${SWAYSOCK:-}" ] || exit 0
+
+i=0
+while [ "$i" -lt 20 ]; do
+    if swaymsg output "$conn" transform "$sway" >/dev/null 2>&1; then
+        exit 0
+    fi
+    i=$((i + 1))
+    sleep 0.2
+done
+exit 0

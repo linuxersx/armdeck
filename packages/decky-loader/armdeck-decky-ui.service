@@ -1,0 +1,7 @@
+[Unit]
+Description=Match Decky Loader to Steam UI
+After=plugin_loader.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/armdeck-decky-loader check

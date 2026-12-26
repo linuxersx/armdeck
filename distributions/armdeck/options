@@ -1,0 +1,18 @@
+# ArmDeck 发行版配置（aarch64）
+DISTRO=armdeck
+ARCH=aarch64
+
+# 默认会话 / 显示管理器
+SESSION=taiji-wayland
+DISPLAY_MANAGER=sddm
+
+# 软件包清单（rootfs 构建用）
+PKG_LIST=distributions/armdeck/packages-taiji.txt
+
+# 镜像布局（两分区：ESP + ARMDECK btrfs，rootfs A/B 与数据都在 btrfs）
+ESP_SIZE=1G
+ROOTFS_FS=squashfs
+ROOTFS_LABEL=ARMDECK
+DATA_FS=btrfs
+DATA_LABEL=ARMDECK_DATA
+ESP_LABEL=ARMDECK_ESP

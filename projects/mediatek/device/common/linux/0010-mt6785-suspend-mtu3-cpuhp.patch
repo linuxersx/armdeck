@@ -1,0 +1,189 @@
+--- a/drivers/usb/mtu3/mtu3.h
++++ b/drivers/usb/mtu3/mtu3.h
+@@ -361,6 +361,10 @@
+ 	unsigned is_self_powered:1;
+ 	unsigned test_mode:1;
+ 	unsigned softconnect:1;
++	/* 实际写入硬件的 D+ pullup 状态：softconnect 表示"用户态是否希望连接"，
++	 * system suspend 会软断开但保留 softconnect 以便 resume 恢复，
++	 * 因此 IP sleep 判断必须看真实引脚状态而不是 softconnect。 */
++	unsigned pullup:1;
+ 	unsigned u1_enable:1;
+ 	unsigned u2_enable:1;
+ 	unsigned u3_capable:1;
+--- a/drivers/usb/mtu3/mtu3_core.c
++++ b/drivers/usb/mtu3/mtu3_core.c
+@@ -346,6 +346,9 @@
+ 	else
+ 		mtu3_hs_softconn_set(mtu, is_on);
+ 
++	/* 记录实际引脚状态，供 ssusb_gadget_ip_sleep_check() 判断 */
++	mtu->pullup = !!is_on;
++
+ 	dev_info(mtu->dev, "gadget (%s) pullup D%s\n",
+ 		usb_speed_string(mtu->speed), is_on ? "+" : "-");
+ }
+@@ -1022,11 +1025,13 @@
+ 	if (!mtu)
+ 		return true;
+ 
+-	/* device is started and pullup D+, ip can sleep */
+-	if (mtu->is_active && mtu->softconnect)
++	/* 设备已启动且 D+ 实际拉高时，IP 可以进 sleep */
++	if (mtu->is_active && mtu->pullup)
+ 		return true;
+ 
+-	/* ip can't sleep if not pullup D+ when support device mode */
++	/* D+ 未拉高时硬件不会进 sleep，此时不应等待，否则 system suspend
++	 * 软断开后仍用 softconnect=1 去等 SSUSB_IP_SLEEP_STS，必然 100ms
++	 * 超时并返回 -EBUSY，导致整个 suspend 中止。 */
+ 	return false;
+ }
+ 
+--- a/drivers/soc/mediatek/Kconfig
++++ b/drivers/soc/mediatek/Kconfig
+@@ -89,4 +89,13 @@
+ 	  information about the SoC to the userspace including the
+ 	  manufacturer name, marketing name and soc name.
+ 
++config MTK_CPUHP_MT6785
++	tristate "MediaTek MT6785 CPU hotplug power-down shim"
++	depends on ARCH_MEDIATEK && HOTPLUG_CPU
++	help
++	  After a MT6785 CPU is dead, issue the MTK SIP POWER_DOWN_CORE call
++	  (and POWER_DOWN_CLUSTER for the last CPU of a cluster), matching the
++	  vendor ATF expectations.  Without it the next PSCI CPU_ON may never
++	  complete on this platform.
++
+ endmenu
+--- a/drivers/soc/mediatek/Makefile
++++ b/drivers/soc/mediatek/Makefile
+@@ -9,3 +9,4 @@
+ obj-$(CONFIG_MTK_MMSYS) += mtk-mutex.o
+ obj-$(CONFIG_MTK_SVS) += mtk-svs.o
+ obj-$(CONFIG_MTK_SOCINFO) += mtk-socinfo.o
++obj-$(CONFIG_MTK_CPUHP_MT6785) += mtk-cpuhp-mt6785.o
+--- a/arch/arm64/boot/dts/mediatek/mt6785.dtsi
++++ b/arch/arm64/boot/dts/mediatek/mt6785.dtsi
+@@ -350,12 +350,14 @@
+ 				core5 {
+ 					cpu = <&cpu5>;
+ 				};
++			};
+ 
+-				core6 {
++			cluster1 {
++				core0 {
+ 					cpu = <&cpu6>;
+ 				};
+ 
+-				core7 {
++				core1 {
+ 					cpu = <&cpu7>;
+ 				};
+ 			};
+--- /dev/null
++++ b/drivers/soc/mediatek/mtk-cpuhp-mt6785.c
+@@ -0,0 +1,102 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * MT6785 CPU hotplug power-down workaround.
++ *
++ * Vendor kernel (MiCode Xiaomi_Kernel_OpenSource, begonia-r-oss, 4.14)
++ * installs its own CPU hotplug shim at CPUHP_BP_PREPARE_DYN: after a CPU is
++ * dead it issues the MTK SIP POWER_DOWN_CORE call, and POWER_DOWN_CLUSTER
++ * when the last CPU of a cluster goes down.
++ *
++ * Without that step the ATF leaves the core in a state where the next
++ * PSCI CPU_ON never completes: offlining succeeds ("psci: CPU1 killed"),
++ * but onlining hangs and eventually wedges another CPU (RCU stall).
++ *
++ * SIP IDs from vendor mt-plat/mtk_secure_api.h (AArch64 sets bit 30):
++ *   MTK_SIP_POWER_DOWN_CLUSTER (0x82000210 | 0x40000000) = 0xc2000210
++ *   MTK_SIP_POWER_UP_CLUSTER   (0x82000211 | 0x40000000) = 0xc2000211
++ *   MTK_SIP_POWER_DOWN_CORE    (0x82000212 | 0x40000000) = 0xc2000212
++ *   MTK_SIP_POWER_UP_CORE      (0x82000213 | 0x40000000) = 0xc2000213
++ *
++ * The vendor's cpuhp_platform_cpuon() is a no-op on MT6785; CPU_ON itself is
++ * handled by PSCI/ATF, so only the power-down path is replicated here.
++ */
++
++#include <linux/arm-smccc.h>
++#include <linux/cpu.h>
++#include <linux/cpumask.h>
++#include <linux/init.h>
++#include <linux/kernel.h>
++#include <linux/of.h>
++
++#define MTK_SIP_POWER_DOWN_CLUSTER	0xc2000210UL
++#define MTK_SIP_POWER_DOWN_CORE		0xc2000212UL
++
++/* MT6785: cluster0 = cpu0-5 (A55), cluster1 = cpu6-7 (A76) */
++#define MTK6785_CLUSTER0_FIRST		0
++#define MTK6785_CLUSTER0_LAST		5
++#define MTK6785_CLUSTER1_FIRST		6
++#define MTK6785_CLUSTER1_LAST		7
++
++static int mt6785_cpu_cluster(unsigned int cpu)
++{
++	return cpu >= MTK6785_CLUSTER1_FIRST ? 1 : 0;
++}
++
++static bool mt6785_cluster_has_online_cpu(int cluster, unsigned int dying)
++{
++	unsigned int first = cluster ? MTK6785_CLUSTER1_FIRST
++				     : MTK6785_CLUSTER0_FIRST;
++	unsigned int last = cluster ? MTK6785_CLUSTER1_LAST
++				    : MTK6785_CLUSTER0_LAST;
++	unsigned int cpu;
++
++	for (cpu = first; cpu <= last; cpu++) {
++		if (cpu == dying)
++			continue;
++		if (cpu_online(cpu))
++			return true;
++	}
++
++	return false;
++}
++
++static int mt6785_cpuhp_up(unsigned int cpu)
++{
++	/* vendor cpuhp_platform_cpuon() 在 MT6785 上是空实现 */
++	return 0;
++}
++
++static int mt6785_cpuhp_dead(unsigned int cpu)
++{
++	struct arm_smccc_res res;
++	int cluster = mt6785_cpu_cluster(cpu);
++
++	/* 通知 ATF 该 core 已经下线，需要真正断电 */
++	arm_smccc_smc(MTK_SIP_POWER_DOWN_CORE, cpu, 0, 0, 0, 0, 0, 0, &res);
++	pr_debug("mt6785-cpuhp: CPU%u POWER_DOWN_CORE ret=%ld\n",
++		 cpu, (long)res.a0);
++
++	/* 同簇最后一个 CPU 下线时，再关簇 */
++	if (!mt6785_cluster_has_online_cpu(cluster, cpu)) {
++		arm_smccc_smc(MTK_SIP_POWER_DOWN_CLUSTER, cluster,
++			      0, 0, 0, 0, 0, 0, &res);
++		pr_debug("mt6785-cpuhp: cluster%d POWER_DOWN_CLUSTER ret=%ld\n",
++			 cluster, (long)res.a0);
++	}
++
++	return 0;
++}
++
++static int __init mt6785_cpuhp_init(void)
++{
++	if (!of_machine_is_compatible("mediatek,mt6785"))
++		return 0;
++
++	cpuhp_setup_state_nocalls(CPUHP_BP_PREPARE_DYN,
++				  "soc/mediatek/mt6785-cpuhp:prepare",
++				  mt6785_cpuhp_up, mt6785_cpuhp_dead);
++
++	pr_info("mt6785-cpuhp: MTK SIP power-down shim registered\n");
++	return 0;
++}
++late_initcall(mt6785_cpuhp_init);

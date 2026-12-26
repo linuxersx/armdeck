@@ -1,0 +1,10 @@
+--- a/src/rendervulkan.cpp
++++ b/src/rendervulkan.cpp
+@@ -2081,5 +2081,6 @@
+ 	scratchDescriptor.buffer = m_device->m_uploadBuffer;
+ 	scratchDescriptor.offset = m_renderBufferOffset;
+-	scratchDescriptor.range = VK_WHOLE_SIZE;
++	/* PanVK：非零 offset 下 VK_WHOLE_SIZE 会越过 buffer 末尾，UBO 读出全 0。 */
++	scratchDescriptor.range = std::min<uint32_t>( CVulkanDevice::upload_buffer_size - m_renderBufferOffset, 4096 );
+ 
+ 	VkDescriptorSet descriptorSet = m_device->descriptorSet( this );

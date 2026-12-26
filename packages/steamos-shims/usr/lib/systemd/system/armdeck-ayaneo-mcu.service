@@ -1,0 +1,18 @@
+# Switch AYANEO MCU gamepad from native HID (4001:0428) to Xbox 360 mode
+# (045e:028e) at boot so the kernel xpad driver and Steam recognize it
+# natively. Must run before inputplumber and the display manager: the
+# InputPlumber device rule matches source devices by 045e:028e.
+# Devices without /dev/ttyHS0 are skipped by ConditionPathExists.
+[Unit]
+Description=Configure AYANEO MCU gamepad mode
+After=local-fs.target systemd-tmpfiles-setup-dev.service
+Before=inputplumber.service display-manager.service
+ConditionPathExists=/dev/ttyHS0
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/lib/armdeck-osp/armdeck-ayaneo-mcu xbox
+
+[Install]
+WantedBy=multi-user.target

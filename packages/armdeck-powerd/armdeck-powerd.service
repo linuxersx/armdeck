@@ -1,0 +1,14 @@
+[Unit]
+Description=ArmDeck 电源与休眠策略
+After=multi-user.target
+
+[Service]
+Type=simple
+ExecStart=/usr/libexec/armdeck-powerd daemon
+# 停止时解冻、恢复亮度/外设，避免会话卡死。
+ExecStopPost=-/usr/libexec/armdeck-powerd wake
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

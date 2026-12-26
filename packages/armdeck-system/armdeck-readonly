@@ -1,0 +1,134 @@
+#!/bin/sh
+# Copyright (c) 2026 ArmDeck
+# armdeck-readonly enable|disable|status：切换根文件系统只读/可写。
+# overlayfs 不支持 mount -o remount,ro /，因此通过 btrfs 子卷的 ro 属性
+# 切换当前 @overlayA/B；/home 与 /var 是独立子卷，始终保持可写。
+set -u
+
+BIN=/usr/bin/armdeck-update
+TOP=/run/armdeck-readonly/data
+STATE_KEY=system-mode
+
+usage() {
+    echo "用法: armdeck-readonly [status|enable|disable]" >&2
+    echo "  enable   将根文件系统设为只读（/home、/var 保持可写，默认）" >&2
+    echo "  disable  将根文件系统设为可写（维护/调试用）" >&2
+    echo "  status   显示当前挂载状态与持久模式" >&2
+}
+
+slot_name() {
+    s=$("$BIN" helper state-get slot 2>/dev/null || true)
+    case "$s" in B) echo B ;; *) echo A ;; esac
+}
+
+mount_data_top() {
+    dev="$(findmnt -no SOURCE /home 2>/dev/null | head -n 1 || true)"
+    dev="${dev%%[*}"
+    if [ -z "$dev" ]; then
+        dev="$(readlink -f /dev/disk/by-partlabel/ARMDECK 2>/dev/null || true)"
+    fi
+    [ -n "$dev" ] || return 1
+    mkdir -p "$TOP" 2>/dev/null || return 1
+    if ! awk -v m="$TOP" '$2 == m { found=1 } END { exit !found }' /proc/mounts; then
+        mount -t btrfs -o subvolid=5,noatime "$dev" "$TOP" 2>/dev/null || return 1
+    fi
+    return 0
+}
+
+subvol_path() {
+    slot=$(slot_name)
+    printf '%s/@overlay%s\n' "$TOP" "$slot"
+}
+
+persist_mode() {
+    [ "$(id -u)" = "0" ] || { echo "需要 root 权限" >&2; return 1; }
+    [ -x "$BIN" ] || { echo "缺少 $BIN" >&2; return 1; }
+    "$BIN" helper state-set "$STATE_KEY" "$1" >/dev/null 2>&1
+}
+
+set_overlay_ro() {
+    mode=$1  # true | false
+    mount_data_top || return 1
+    sv="$(subvol_path)"
+    [ -d "$sv" ] || return 1
+    if command -v btrfs >/dev/null 2>&1; then
+        btrfs property set "$sv" ro "$mode" 2>/dev/null && return 0
+    fi
+    [ "$mode" = "true" ] && num=1 || num=0
+    "$BIN" helper btrfs-subvol-set-ro "$sv" "$num" >/dev/null 2>&1
+    return $?
+}
+
+get_overlay_ro() {
+    mount_data_top || return 1
+    sv="$(subvol_path)"
+    [ -d "$sv" ] || return 1
+    val=$(btrfs property get "$sv" ro 2>/dev/null | sed -n 's/^ro=//p' | head -n 1)
+    case "$val" in
+        true) echo ro ;;
+        false) echo rw ;;
+        *) return 1 ;;
+    esac
+}
+
+cmd_status() {
+    actual="$(get_overlay_ro 2>/dev/null || true)"
+    if [ "$actual" = "ro" ]; then
+        echo "root: readonly (ro)"
+    elif [ "$actual" = "rw" ]; then
+        echo "root: writable (rw)"
+    else
+        opts="$(awk '$2 == "/" { print $4; exit }' /proc/mounts 2>/dev/null)"
+        case ",$opts," in *,ro,*) echo "root: readonly (ro)" ;; *) echo "root: writable (rw)" ;; esac
+    fi
+    mode="$("$BIN" helper state-get "$STATE_KEY" 2>/dev/null || true)"
+    # 未写入 state 时默认只读，与 initramfs 默认值一致。
+    # Default to read-only when state is missing, matching initramfs.
+    [ -n "$mode" ] || mode=ro
+    echo "saved: $mode"
+    echo "home: $(awk '$2 == "/home" { print $4; exit }' /proc/mounts 2>/dev/null | cut -d, -f1)"
+    echo "var:  $(awk '$2 == "/var" { print $4; exit }' /proc/mounts 2>/dev/null | cut -d, -f1)"
+}
+
+case "${1:-status}" in
+    status)
+        cmd_status
+        exit 0
+        ;;
+    enable)
+        [ "$(id -u)" = "0" ] || { echo "需要 root 权限" >&2; exit 1; }
+        if ! persist_mode ro; then
+            echo "写入持久模式失败" >&2
+            exit 1
+        fi
+        sync
+        if set_overlay_ro true; then
+            echo "根文件系统已设为只读（/home 和 /var 保持可写）"
+            exit 0
+        fi
+        persist_mode rw >/dev/null 2>&1 || true
+        echo "切换只读失败" >&2
+        exit 1
+        ;;
+    disable)
+        [ "$(id -u)" = "0" ] || { echo "需要 root 权限" >&2; exit 1; }
+        if ! persist_mode rw; then
+            echo "写入持久模式失败" >&2
+            exit 1
+        fi
+        if set_overlay_ro false; then
+            echo "根文件系统已设为可写"
+            exit 0
+        fi
+        echo "切换可写失败" >&2
+        exit 1
+        ;;
+    -h|--help|help)
+        usage
+        exit 0
+        ;;
+    *)
+        usage
+        exit 2
+        ;;
+esac

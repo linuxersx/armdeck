@@ -1,0 +1,13 @@
+[Unit]
+Description=Monitor USB adb health and soft-reconnect UDC when link drops
+After=armdeck-adbd.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStart=/usr/libexec/armdeck-adbd-watch
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

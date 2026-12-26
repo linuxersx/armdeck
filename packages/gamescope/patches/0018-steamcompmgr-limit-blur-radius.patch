@@ -1,0 +1,68 @@
+0018：限制客户端请求的全屏模糊半径（GAMESCOPE_MAX_BLUR_RADIUS）。
+
+Steam 大屏在打开侧边栏/弹层时会把 X root 属性 GAMESCOPE_BLUR_RADIUS 设成
+32（换算后半径 17），gamescope 每帧都要做一遍全屏高斯模糊。Mali-G76 MP4
+上这个代价极大，KPA 实测（侧边栏打开、3 秒窗口）：
+
+  半径 17（Steam 默认）  7.0fps
+  半径 8                10.3fps
+  半径 5                12.0fps
+  半径 3                13.7fps
+  关闭                  20.3fps
+
+另外即使把半径压到 0，只要客户端请求的 blur mode 不是 OFF，gamescope 仍会
+选择模糊合成路径，再损失约 6fps（26 → 20），所以半径上限为 0 时同时把
+blur mode 强制为 OFF。
+
+新增环境变量 GAMESCOPE_MAX_BLUR_RADIUS 限制半径上限，0 表示完全忽略客户端
+的模糊请求。未设置时保持上游行为，不影响其它机型。
+
+diff --git a/src/steamcompmgr.cpp b/src/steamcompmgr.cpp
+index 2ff296b..5bcd431 100644
+--- a/src/steamcompmgr.cpp
++++ b/src/steamcompmgr.cpp
+@@ -1307,7 +1307,24 @@ int g_nActiveUpscaleSharpness = 0;
+ BlurMode g_BlurMode = BLUR_MODE_OFF;
+ BlurMode g_BlurModeOld = BLUR_MODE_OFF;
+ unsigned int g_BlurFadeDuration = 0;
+-int g_BlurRadius = 5;
++// 部分低端 GPU（例如 Mali-G76 MP4）上全屏高斯模糊的代价极高：KPA 上
++// Steam 大屏请求半径 17 的模糊时，侧边栏帧率会从 20fps 掉到 7fps；即使
++// 半径降到 0，只要 blur mode 不是 OFF 仍会走模糊合成路径（再损失约 6fps）。
++// GAMESCOPE_MAX_BLUR_RADIUS 用于限制客户端请求的模糊半径，0 表示完全忽略
++// 客户端的模糊请求。未设置时保持上游行为（不额外限制）。
++static int GetBlurRadiusCap()
++{
++	static const int s_nCap = []() {
++		const char *pCap = getenv( "GAMESCOPE_MAX_BLUR_RADIUS" );
++		if ( !pCap || !*pCap )
++			return int( kMaxBlurRadius - 1 );
++		const int nCap = atoi( pCap );
++		return nCap < 0 ? 0 : std::min( nCap, int( kMaxBlurRadius - 1 ) );
++	}();
++	return s_nCap;
++}
++
++int g_BlurRadius = std::min<int>( 5, GetBlurRadiusCap() );
+ unsigned int g_BlurFadeStartTime = 0;
+ 
+ pid_t focusWindow_pid, sdFocusWindow_pid;
+@@ -7279,6 +7296,9 @@ handle_property_notify(xwayland_ctx_t *ctx, XPropertyEvent *ev)
+ 		BlurMode newBlur = (BlurMode)get_prop( ctx, ctx->root, ctx->atoms.gamescopeBlurMode, 0 );
+ 		if (newBlur < BLUR_MODE_OFF || newBlur > BLUR_MODE_ALWAYS)
+ 			newBlur = BLUR_MODE_OFF;
++		// 半径上限为 0 时直接忽略模糊请求，避免仍走模糊合成路径。
++		if ( GetBlurRadiusCap() == 0 )
++			newBlur = BLUR_MODE_OFF;
+ 
+ 		if (newBlur != g_BlurMode) {
+ 			g_BlurFadeStartTime = get_time_in_milliseconds();
+@@ -7290,7 +7310,7 @@ handle_property_notify(xwayland_ctx_t *ctx, XPropertyEvent *ev)
+ 	if ( ev->atom == ctx->atoms.gamescopeBlurRadius )
+ 	{
+ 		unsigned int pixel = get_prop( ctx, ctx->root, ctx->atoms.gamescopeBlurRadius, 0 );
+-		g_BlurRadius = (int)clamp((pixel / 2) + 1, 1u, kMaxBlurRadius - 1);
++		g_BlurRadius = std::min( (int)clamp((pixel / 2) + 1, 1u, kMaxBlurRadius - 1), GetBlurRadiusCap() );
+ 		if ( g_BlurMode )
+ 			hasRepaint = true;
+ 	}

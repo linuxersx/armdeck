@@ -1,0 +1,25 @@
+#!/bin/sh
+# pre-SDDM picker 的 SDL 关闭了 HIDAPI（SDL_JOYSTICK_HIDAPI=0），只能看到
+# evdev/js 手柄。Steam 大屏留下的 InputPlumber target 是 deck-uhid（只产出
+# hidraw，没有 evdev/js），所以切到 picker 后手柄按键会失效。
+# 启动 picker 前按机型切回对应的 evdev/js 手柄 target（由
+# armdeck-gamepad-profile auto 根据 DTB gamepad-layout 选择）：
+#   - 任天堂布局（nintendo，或未标注的旧 DTB）→ switch-pro
+#     （hid-nintendo 提供 evdev/js）
+#   - Xbox 布局（Odin2 Portal / Odin3 Portal 等 xbox）→ xbox360
+#     （InputPlumber xb360 直接提供 evdev/js）
+
+if [ -x /usr/local/bin/armdeck-gamepad-profile ]; then
+	/usr/local/bin/armdeck-gamepad-profile auto >/dev/null 2>&1 || true
+fi
+
+# 等虚拟手柄节点枚举完成，避免 picker 的 SDL 初始化太早而看不到手柄。
+i=0
+while [ "$i" -lt 30 ]; do
+	if grep -Eqs 'Nintendo Switch Pro Controller|Microsoft X-Box 360 pad' \
+		/sys/class/input/input*/name 2>/dev/null; then
+		break
+	fi
+	sleep 0.1
+	i=$((i + 1))
+done

@@ -1,0 +1,15 @@
+#!/bin/bash
+# armdeck-osp — Steam 的「系统更新通道」钩子（steamos-select-branch 兼容桩）。
+# 缺失时 OOBE 会记录 "failed to query current OS branch"。
+#
+# Valve 的参数约定：
+#   -l          列出通道 token
+#   -c          输出当前通道 token
+#   <branch>    设置通道
+set -u
+case "${1:-}" in
+  -l) printf '%s\n' stable ;;
+  -c) printf '%s\n' stable ;;
+  *)  : ;;   # 设置通道：接受但什么都不做
+esac
+exit 0

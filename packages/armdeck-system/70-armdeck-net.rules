@@ -1,0 +1,4 @@
+# QCOM ath12k comes up as wlan0, then systemd/udev's predictable naming
+# renames it to wlp1s0.  Keep the historical name so the same rootfs works on
+# both MT6785 (wlan0) and SM8750 (ath12k) without per-platform scripts.
+SUBSYSTEM=="net", ACTION=="add", KERNEL=="wlp1s0", NAME="wlan0"

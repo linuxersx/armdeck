@@ -1,0 +1,20 @@
+[Unit]
+Description=ArmDeck Switch Pro Controller (057e:2009 uhid)
+Documentation=https://github.com/dekuNukem/Nintendo_Switch_Reverse_Engineering
+# 手柄由内核模块/rsinput 晚于本服务出现时也要能起来。
+StartLimitIntervalSec=0
+# SSC/hexagonrpcd 先起来；KPA 等没有 SSC 的机器上 armdeck-ssc 会直接退出。
+After=local-fs.target armdeck-ssc.service
+Wants=armdeck-ssc.service
+
+[Service]
+Type=simple
+ExecStart=/usr/libexec/armdeck-switchp
+# 删除运行时写的物理手柄隐藏规则，切到 InputPlumber 时不留副作用。
+ExecStopPost=/usr/libexec/armdeck-switchp-cleanup
+# 物理手柄还没出现时重试；用户切到其他 profile 会 disable 本服务。
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Return to Game Mode
+Name[zh_CN]=返回游戏模式
+Comment=Switch back to the Steam game session
+Comment[zh_CN]=切回 Steam 大屏（Game Mode）会话
+Icon=steam
+Exec=steamos-session-select gamescope
+Terminal=false
+Categories=Game;System;
+Keywords=steam;gamescope;gaming;session;

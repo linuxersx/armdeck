@@ -1,0 +1,362 @@
+#!/bin/busybox sh
+set -eu
+
+BB=/bin/busybox
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+
+msg() { echo "[armdeck-init] $*" >/dev/ttyGS0 2>/dev/null || echo "[armdeck-init] $*"; }
+fatal() {
+    msg "FATAL: $*"
+    msg "drop to rescue shell"
+    # Air Mini: connect the MT6359 DAC to HP L/R Ext / LINEOUT before use.
+    i=0
+    while [ $i -lt 20 ] && [ ! -e /dev/snd/controlC0 ]; do
+        sleep 1
+        i=$((i + 1))
+    done
+    if [ -x /bin/alsactl ] && [ -e /dev/snd/controlC0 ]; then
+        /bin/alsactl set "HP Mux" 2 2>/dev/null || true
+        /bin/alsactl set "LOL Mux" 1 2>/dev/null || true
+        /bin/alsactl set "DAC In Mux" 0 2>/dev/null || true
+        /bin/alsactl set "Headset Volume" 0x12 2>/dev/null || true
+        /bin/alsactl set "Lineout Volume" 0x12 2>/dev/null || true
+    fi
+    exec $BB sh -i </dev/ttyGS0 >/dev/ttyGS0 2>&1
+}
+
+$BB --install -s /bin 2>/dev/null || true
+
+mkdir -p /proc /sys /dev /dev/pts /run /tmp /media /ro /sysroot /overlay
+mount -t devtmpfs devtmpfs /dev 2>/dev/null || mount -t tmpfs tmpfs /dev
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t tmpfs tmpfs /run
+mount -t tmpfs tmpfs /tmp
+mkdir -p /dev/pts
+mount -t devpts -o mode=0620,ptmxmode=0666 devpts /dev/pts 2>/dev/null || \
+    mount -t devpts devpts /dev/pts 2>/dev/null || true
+[ -e /dev/ptmx ] || ln -sf /dev/pts/ptmx /dev/ptmx 2>/dev/null || true
+mount -t configfs configfs /sys/kernel/config 2>/dev/null || true
+
+# Board identity from DTB: model for display, compatible for logic.
+DT=/sys/firmware/devicetree/base
+BOARD_MODEL="$(tr -d '\0' < "$DT/model" 2>/dev/null || true)"
+BOARD_COMPAT="$(tr '\0' '\n' < "$DT/compatible" 2>/dev/null | head -1 || true)"
+[ -n "$BOARD_MODEL" ] || BOARD_MODEL=Armdeck
+[ -n "$BOARD_COMPAT" ] || BOARD_COMPAT=unknown
+case "$BOARD_COMPAT" in
+    ayaneo,*) BOARD_VENDOR=AYANEO ;;
+    konkr,*)  BOARD_VENDOR=Konkr ;;
+    *)        BOARD_VENDOR=Armdeck ;;
+esac
+BOARD_HOSTNAME="$(printf '%s' "$BOARD_MODEL" | tr 'A-Z' 'a-z' | \
+    tr -cs 'a-z0-9' '-' | sed 's/^-*//;s/-*$//')"
+[ -n "$BOARD_HOSTNAME" ] || BOARD_HOSTNAME=armdeck
+
+
+# Console gadget: ACM serial (and ECM network for optional host access).
+G=/sys/kernel/config/usb_gadget/armdeck
+mkdir -p "$G"
+echo 0x1d6b > "$G/idVendor" 2>/dev/null || true
+echo 0x0104 > "$G/idProduct" 2>/dev/null || true
+mkdir -p "$G/strings/0x409"
+echo 0123456789 > "$G/strings/0x409/serialnumber" 2>/dev/null || true
+echo "$BOARD_VENDOR" > "$G/strings/0x409/manufacturer" 2>/dev/null || true
+echo "$BOARD_MODEL" > "$G/strings/0x409/product" 2>/dev/null || true
+mkdir -p "$G/configs/c.1/strings/0x409"
+echo "ACM+ECM" > "$G/configs/c.1/strings/0x409/configuration" 2>/dev/null || true
+mkdir -p "$G/functions/acm.usb0" "$G/functions/ecm.usb0"
+ln -s "$G/functions/acm.usb0" "$G/configs/c.1/" 2>/dev/null || true
+ln -s "$G/functions/ecm.usb0" "$G/configs/c.1/" 2>/dev/null || true
+UDC=""
+i=0
+while [ $i -lt 20 ]; do
+    UDC=$(ls /sys/class/udc 2>/dev/null | head -1)
+    [ -n "$UDC" ] && break
+    sleep 1
+    i=$((i+1))
+done
+if [ -n "$UDC" ]; then
+    echo "$UDC" > "$G/UDC" 2>/dev/null || true
+fi
+sleep 1
+
+# USB ECM debug/update network. The host side uses 172.16.42.2/24.
+ip link set usb0 up 2>/dev/null || true
+ip addr add 172.16.42.1/24 dev usb0 2>/dev/null || true
+msg "usb0 configured: 172.16.42.1/24"
+
+# Air Mini debug shell: no rootfs, no switch_root, no automatic WiFi.
+# Load modules by hand from /lib/modules/$(uname -r) so the first hanging step is
+# visible on the ttyGS0 console.
+if grep -q 'airminidebug' /proc/cmdline; then
+    msg "airminidebug: initramfs shell (no rootfs, no switch_root, no WiFi auto)"
+    mdev -s 2>/dev/null || true
+    cd /lib/modules/$(uname -r) 2>/dev/null || true
+    {
+        echo "===== $BOARD_MODEL DEBUG ====="
+        echo "cmdline: $(cat /proc/cmdline)"
+        echo "modules: $(ls *.ko 2>/dev/null | tr '\n' ' ')"
+        echo "=========================="
+    } >/dev/ttyGS0 2>&1
+    exec $BB sh -i </dev/ttyGS0 >/dev/ttyGS0 2>&1
+fi
+
+# WiFi bring-up: never mount or switch to the SD rootfs.  The test shell and
+# the WLAN driver stay entirely in initramfs, with firmware under
+# /lib/firmware.  This branch must stay before the rootfs mount below.
+
+wifi_bringup() {
+    msg "WiFi: loading modules"
+    cd /lib/modules/$(uname -r) || return 1
+    for m in clk-mt6785-pg.ko sspm.ko btif_drv.ko connadp.ko \
+             wmt_drv.ko wmt_chrdev_wifi.ko; do
+        insmod "$m" 2>/dev/null || true
+    done
+    # wlan_drv_gen4m snapshots the WMT EMI base at module init, so
+    # /bin/wmt_init must run before it is loaded.
+    /bin/wmt_init >/dev/null 2>&1 || true
+    insmod wlan_drv_gen4m.ko 2>/dev/null || true
+
+    # Inject this unit's Wi-Fi NVRAM (factory MAC / TX power / country).
+    # gen4m protocol: write(/dev/wmtWifi, "WR-BUF:NVRAM" + 2048 bytes).
+    NVDATA_DEV=""
+    for d in /dev/mmcblk0p6 /dev/disk/by-partlabel/nvdata; do
+        [ -e "$d" ] && { NVDATA_DEV="$d"; break; }
+    done
+    if [ -n "$NVDATA_DEV" ]; then
+        mkdir -p /mnt/nvdata
+        if mount -t ext4 -o ro,noload "$NVDATA_DEV" /mnt/nvdata 2>/dev/null || \
+           mount -t ext4 -o ro "$NVDATA_DEV" /mnt/nvdata 2>/dev/null; then
+            NVRAM_FILE=/mnt/nvdata/APCFG/APRDEB/WIFI
+            if [ -r "$NVRAM_FILE" ]; then
+                { printf "WR-BUF:NVRAM"; dd if="$NVRAM_FILE" bs=1 count=2048 2>/dev/null; } > /tmp/nvram.bin
+                i=0
+                while [ $i -lt 5 ]; do
+                    dd if=/tmp/nvram.bin of=/dev/wmtWifi bs=2060 count=1 2>/dev/null && break
+                    sleep 0.2
+                    i=$((i+1))
+                done
+            fi
+        fi
+    fi
+
+    msg "WiFi: power on"
+    echo 1 > /dev/wmtWifi 2>/dev/null || true
+    i=0
+    while [ $i -lt 150 ]; do
+        [ -e /sys/class/net/wlan0 ] && break
+        sleep 0.1
+        i=$((i+1))
+    done
+
+    # Regulatory domain: default world ("00"). Override by writing a code
+    # (e.g. "CN") to /etc/wireless-regdom. Needs an `iw` binary; the
+    # initramfs has none, so the rootfs service applies it after boot.
+    REGDOM=00
+    for f in /etc/wireless-regdom /sysroot/etc/wireless-regdom; do
+        [ -r "$f" ] && { REGDOM=$(cat "$f" 2>/dev/null); break; }
+    done
+    if command -v iw >/dev/null 2>&1; then
+        iw reg set "$REGDOM" 2>/dev/null || true
+    fi
+
+    cd /
+    if [ -e /sys/class/net/wlan0 ]; then
+        msg "WiFi: wlan0 ready"
+        return 0
+    fi
+    msg "WiFi: wlan0 not found"
+    return 1
+}
+
+drm_bringup() {
+    msg "DRM: loading modules"
+    cd /lib/modules/$(uname -r) || return 1
+    # Air Mini: AP AUXADC provides the four analog-stick channels.
+    # Built-in adc-joystick defers until this provider is present.
+    [ -f mt6577_auxadc.ko ] && insmod mt6577_auxadc.ko 2>/dev/null || true
+    insmod cec.ko 2>/dev/null || true
+    insmod drm_display_helper.ko 2>/dev/null || true
+    insmod drm_dma_helper.ko 2>/dev/null || true
+    insmod mediatek-drm.ko 2>/dev/null || true
+
+    # mediatek-drm now defers drm_client_setup() to system_long_wq so the
+    # first fbdev atomic commit cannot deadlock with deferred_probe_work.
+    # Wait for the DRM framebuffer before handing over to systemd, otherwise
+    # SDDM can start while fbcon is still unbound.
+    i=0
+    while [ $i -lt 80 ]; do
+        grep -q mediatekdrmfb /proc/fb 2>/dev/null && break
+        sleep 0.1
+        i=$((i+1))
+    done
+
+    cd /
+    if grep -q mediatekdrmfb /proc/fb 2>/dev/null; then
+        msg "DRM: fb0 ready ($(cat /proc/fb | tr '\n' ' '))"
+        return 0
+    fi
+    msg "DRM: framebuffer not ready (continuing boot)"
+    return 1
+}
+
+if grep -q 'initdebug' /proc/cmdline; then
+    # The USB ACM node is created asynchronously by configfs/mtu3.  Do not
+    # exec a shell with a missing /dev/ttyGS0, otherwise init exits and the
+    # device enters a boot loop before it can print anything.
+    mdev -s 2>/dev/null || true
+    i=0
+    while [ ! -e /dev/ttyGS0 ] && [ $i -lt 30 ]; do
+        sleep 0.2
+        i=$((i+1))
+    done
+    msg "initdebug: initramfs-only shell (no rootfs mount, no switch_root)"
+
+    wifi_bringup &
+
+    if [ -e /dev/ttyGS0 ]; then
+        exec $BB sh -i </dev/ttyGS0 >/dev/ttyGS0 2>&1
+    fi
+    exec $BB sh -i </dev/console >/dev/console 2>&1
+fi
+
+# Filesystem helpers needed before switch_root.  mt6360-regulator is now
+# built into the kernel, so the SD supplies (VMCH/VMC) are registered by the
+# time we get here; no modprobe is needed for it.
+for m in overlay exfat nls_cp437 nls_iso8859-1 nls_utf8; do
+    modprobe "$m" 2>/dev/null || true
+done
+# Give the built-in MT6360 regulator/MFD probe a moment to settle before
+# looking for mmcblk1.
+sleep 1
+mdev -s 2>/dev/null || true
+
+find_part() {
+    label="$1"
+    dev=$(blkid -L "$label" 2>/dev/null | head -1 || true)
+    if [ -z "$dev" ]; then
+        dev=$(findfs "LABEL=$label" 2>/dev/null | head -1 || true)
+    fi
+    # Konkr commonly exposes the SD card as mmcblk1. Keep this fallback for
+    # first boot when labels/udev are not available yet.
+    if [ -z "$dev" ]; then
+        case "$label" in
+            ARMDECK) dev=/dev/mmcblk1p2 ;;
+            ARMDECK_OVERLAY) dev=/dev/mmcblk1p3 ;;
+        esac
+    fi
+    [ -e "$dev" ] && echo "$dev"
+}
+
+# The SD controller may defer until the built-in MT6360 regulator is ready;
+# wait for the label instead of racing the mmc enumeration.
+ROOTDEV=""
+i=0
+while [ $i -lt 15 ]; do
+    ROOTDEV="$(find_part ARMDECK || true)"
+    [ -n "$ROOTDEV" ] && break
+    sleep 1
+    i=$((i+1))
+done
+[ -n "$ROOTDEV" ] || fatal "SD partition LABEL=ARMDECK not found"
+msg "root partition: $ROOTDEV"
+
+# Direct, writable ext4 root filesystem on the ARMDECK SD partition.
+mount -t ext4 -o rw "$ROOTDEV" /sysroot || \
+    fatal "cannot mount ext4 root $ROOTDEV"
+msg "ext4 root mounted: $ROOTDEV"
+if [ ! -e /sysroot/sbin/init ]; then
+    fatal "rootfs has no /sbin/init"
+fi
+
+# Never let systemd-firstboot take over the console. The image build used to
+# delete /etc/machine-id, which made firstboot prompt on tty1 and block
+# multi-user.target (and therefore sshd/serial-getty).
+mkdir -p /sysroot/etc/systemd/system
+MID=""
+[ -s /sysroot/etc/machine-id ] && MID="$(cat /sysroot/etc/machine-id 2>/dev/null || true)"
+if [ -z "$MID" ] || [ "$MID" = "uninitialized" ]; then
+    tr -d '-' < /proc/sys/kernel/random/uuid > /sysroot/etc/machine-id
+    chmod 0444 /sysroot/etc/machine-id
+fi
+if [ ! -s /sysroot/etc/hostname ]; then
+    echo "$BOARD_HOSTNAME" > /sysroot/etc/hostname
+fi
+[ -e /sysroot/etc/localtime ] || \
+    ln -sf /usr/share/zoneinfo/UTC /sysroot/etc/localtime
+ln -sf /dev/null /sysroot/etc/systemd/system/systemd-firstboot.service
+
+# Keep simpledrm/fbcon alive for console debugging. These are only module
+# autoload blacklists: an explicit modprobe before starting SDDM still works.
+mkdir -p /sysroot/etc/modprobe.d
+cat > /sysroot/etc/modprobe.d/armdeck-drm.conf <<'EOF'
+blacklist mediatek_drm
+blacklist panfrost
+EOF
+
+if grep -q 'initdebug' /proc/cmdline; then
+    msg "initdebug: root mounted; dropping to shell"
+    exec $BB sh -i </dev/ttyGS0 >/dev/ttyGS0 2>&1
+fi
+
+# BusyBox switch_root on this kernel leaves the target /dev empty, which
+# makes ttyGS0 disappear after the handoff. Bind the initramfs mounts into
+# the target and exec systemd through chroot instead.
+for d in dev proc sys run; do
+    mkdir -p "/sysroot/$d"
+    mount --bind "/$d" "/sysroot/$d" 2>/dev/null || true
+done
+
+# Regulatory domain: default world ("00"). Put a two-letter code (e.g. CN)
+# in /etc/wireless-regdom to override. The initramfs has no iw binary, so a
+# one-shot service applies it from the rootfs before NetworkManager starts.
+if [ ! -s /sysroot/etc/wireless-regdom ]; then
+    echo 00 > /sysroot/etc/wireless-regdom
+fi
+cat > /sysroot/etc/systemd/system/wifi-regdom.service <<"EOF"
+[Unit]
+Description=Apply wireless regulatory domain
+After=local-fs.target
+Before=NetworkManager.service wpa_supplicant.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=-/bin/sh -c 'r=$(cat /etc/wireless-regdom 2>/dev/null); [ -n "$r" ] || r=00; /usr/bin/iw reg set "$r"'
+
+[Install]
+WantedBy=multi-user.target
+EOF
+mkdir -p /sysroot/etc/systemd/system/multi-user.target.wants
+[ -e /sysroot/etc/systemd/system/multi-user.target.wants/wifi-regdom.service ] || \
+    ln -sf /etc/systemd/system/wifi-regdom.service \
+        /sysroot/etc/systemd/system/multi-user.target.wants/wifi-regdom.service
+
+# Console + graphical desktop. SDDM autologins the "konkr" user into Plasma
+# Wayland; its ExecStartPre explicitly loads mediatek_drm/panfrost, so the
+# modprobe blacklist only prevents early autoload and does not block SDDM.
+mkdir -p /sysroot/etc/systemd/system/multi-user.target.wants
+ln -sf /usr/lib/systemd/system/serial-getty@.service \
+    /sysroot/etc/systemd/system/multi-user.target.wants/serial-getty@ttyGS0.service
+# sshd 保留安装但默认不启用（调试通道走 adb）；需要时手动 systemctl enable --now sshd
+ln -sf /usr/lib/systemd/system/sddm.service \
+    /sysroot/etc/systemd/system/display-manager.service
+ln -sf /usr/lib/systemd/system/graphical.target \
+    /sysroot/etc/systemd/system/default.target
+mkdir -p /sysroot/etc/systemd/system.conf.d
+cat > /sysroot/etc/systemd/system.conf.d/10-armdeck-log.conf <<'EOF'
+[Manager]
+LogTarget=journal
+LogLevel=info
+EOF
+
+msg "starting WiFi bring-up"
+wifi_bringup || msg "WiFi bring-up failed (continuing boot)"
+
+# Bring up DRM/fbcon before chroot.  simplefb is removed by the DRM aperture
+# code; fbcon then lives on mediatekdrmfb instead of staying on simplefb.
+drm_bringup || msg "DRM bring-up failed (continuing boot)"
+
+msg "exec systemd as PID 1 via chroot_exec"
+exec /bin/chroot_exec /sysroot /sbin/init

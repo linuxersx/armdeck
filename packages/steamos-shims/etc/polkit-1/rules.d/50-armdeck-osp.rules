@@ -1,0 +1,22 @@
+// armdeck-osp — 让 wheel 组的 armdeck 会话免密执行 Steam Deck UI 所需的动作
+// （挂起/重启/关机、NetworkManager 联网、时区设置、用户级服务控制、可移动存储）。
+//
+// 关键点：gamescope 大屏会话里弹不出 polkit 密码对话框，所以凡是 Deck UI / OOBE 会
+// 触发的动作都必须在这里免密放行，否则会静默失败（如 OOBE 连不上 WiFi、时区改不了）。
+polkit.addRule(function(action, subject) {
+    if (!subject.isInGroup("wheel")) { return; }
+    if (action.id.indexOf("org.freedesktop.login1.")         == 0 ||  // 挂起/重启/关机
+        action.id.indexOf("org.freedesktop.NetworkManager.") == 0 ||  // Steam 网络界面连接 WiFi
+        action.id.indexOf("org.freedesktop.timedate1.")      == 0 ||  // 时区（OOBE）
+        action.id.indexOf("org.freedesktop.systemd1.")       == 0 ||  // 管理 unit
+        action.id.indexOf("org.freedesktop.UDisks2.")        == 0) {  // 可移动存储
+        return polkit.Result.YES;
+    }
+    // SD 卡格式化：Steam 存储界面调用 steamos-format-device，后者 pkexec 提权到
+    // /usr/lib/hwsupport/format-device.sh。这里精确授权该程序，不再弹密码框
+    // （该脚本自身带有系统盘保护，见文件顶部说明）。
+    if (action.id == "org.freedesktop.policykit.exec" &&
+        action.lookup("program") == "/usr/lib/hwsupport/format-device.sh") {
+        return polkit.Result.YES;
+    }
+});

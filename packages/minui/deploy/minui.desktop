@@ -1,0 +1,6 @@
+[Desktop Entry]
+Name=MinUI
+Comment=MinUI frontend (KMSDRM + evdev)
+Exec=/usr/local/bin/minui-session
+Type=Application
+DesktopNames=MinUI

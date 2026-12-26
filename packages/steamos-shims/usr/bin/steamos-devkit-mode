@@ -1,0 +1,5 @@
+#!/bin/bash
+# armdeck-osp — Steam Deck 开发者模式开关（steamos-devkit-mode 兼容桩）。
+# Steam 会在启动时调用 `steamos-devkit-mode --disable`；缺失会产生 127 错误。
+set -u
+exit 0

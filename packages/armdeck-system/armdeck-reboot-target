@@ -1,0 +1,75 @@
+#!/bin/sh
+# Platform-aware reboot target used by adbd.
+#
+#   adb reboot               -> plain
+#   adb reboot bootloader    -> bootloader
+#   adb reboot recovery      -> recovery
+#
+# MTK:  bootloader -> armdeck-reboot-lk (RTC FAST_BOOT -> LK menu/fastboot)
+# QCOM: bootloader/recovery -> raw reboot(2) RESTART2, which the ABL maps to
+#       FASTBOOT_MODE / RECOVERY_MODE.
+set -u
+
+target="${1:-plain}"
+
+# Companion raw-syscall helper: rootfs /usr/local/bin, initramfs /bin.
+self_dir=$(CDPATH= cd -- "$(dirname -- "$0")" 2>/dev/null && pwd) || self_dir=
+syscall_bin=
+for p in "${self_dir:+$self_dir/armdeck-reboot-syscall}" \
+         /usr/local/bin/armdeck-reboot-syscall \
+         /bin/armdeck-reboot-syscall; do
+    if [ -n "$p" ] && [ -x "$p" ]; then
+        syscall_bin="$p"
+        break
+    fi
+done
+
+compat=
+if [ -r /proc/device-tree/compatible ]; then
+    compat=$(tr '\000' '\n' < /proc/device-tree/compatible 2>/dev/null)
+fi
+
+case "$target" in
+    ''|plain|normal|reboot)
+        # Clean reboot through systemd, same as ROCKNIX.  A raw reboot(2)
+        # skips the orderly PMIC/peripheral shutdown and can leave the
+        # Qualcomm ABL/display/USB in a bad state (menu hang/flash).
+        if [ -x /usr/bin/systemctl ]; then
+            exec /usr/bin/systemctl reboot
+        fi
+        [ -n "$syscall_bin" ] && exec "$syscall_bin" reboot
+        ;;
+    bootloader|fastboot)
+        case "$compat" in
+            *mediatek,*)
+                if [ -x /usr/local/bin/armdeck-reboot-lk ]; then
+                    exec /usr/local/bin/armdeck-reboot-lk
+                fi
+                ;;
+            *qcom,*)
+                [ -n "$syscall_bin" ] && exec "$syscall_bin" bootloader
+                ;;
+        esac
+        ;;
+    recovery)
+        case "$compat" in
+            *qcom,*)
+                [ -n "$syscall_bin" ] && exec "$syscall_bin" recovery
+                ;;
+        esac
+        echo "armdeck-reboot-target: recovery is not supported on this platform" >&2
+        exit 1
+        ;;
+    *)
+        echo "armdeck-reboot-target: unknown target '$target'" >&2
+        exit 2
+        ;;
+esac
+
+# Unknown platform or missing helper: fall back to a normal reboot.
+if [ -x /usr/bin/systemctl ]; then
+    exec /usr/bin/systemctl reboot
+fi
+[ -n "$syscall_bin" ] && exec "$syscall_bin" reboot
+echo "armdeck-reboot-target: no reboot method available" >&2
+exit 1

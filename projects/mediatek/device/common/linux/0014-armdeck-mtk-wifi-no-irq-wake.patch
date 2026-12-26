@@ -1,0 +1,115 @@
+diff --git a/drivers/misc/mediatek/connectivity/common/common_detect/mtk_wcn_stub_alps.c b/drivers/misc/mediatek/connectivity/common/common_detect/mtk_wcn_stub_alps.c
+index cf281b416..724ec32b3 100644
+--- a/drivers/misc/mediatek/connectivity/common/common_detect/mtk_wcn_stub_alps.c
++++ b/drivers/misc/mediatek/connectivity/common/common_detect/mtk_wcn_stub_alps.c
+@@ -587,17 +587,21 @@ int board_sdio_ctrl(unsigned int sdio_port_num, unsigned int on)
+ #endif
+ 		/* off -> on */
+ 		mtk_wcn_cmb_sdio_on(sdio_port_num);
+-		if (wifi_irq != 0xffffffff)
+-			irq_set_irq_wake(wifi_irq, 1);
+-		else
++		/*
++		 * ArmDeck/MTK: do not arm the WLAN IRQ as a wakeup source.
++		 * MT6785 deep suspend only allows RTC + power key wake sources;
++		 * an armed WLAN IRQ triggers irq_pm_handle_wakeup() ->
++		 * pm_system_wakeup() during suspend and aborts deep with
++		 * "Wakeup pending. Abort CPU freeze".
++		 */
++		if (wifi_irq == 0xffffffff)
+ 			CMB_STUB_LOG_PR_WARN("wifi_irq is not available\n");
+ 	} else {
+-			if (wifi_irq != 0xffffffff)
+-				irq_set_irq_wake(wifi_irq, 0);
+-			else
+-				CMB_STUB_LOG_PR_WARN("wifi_irq is not available\n");
+-			/* on -> off */
+-			mtk_wcn_cmb_sdio_off(sdio_port_num);
++		/* ArmDeck/MTK: keep WLAN IRQ out of wake sources (see above). */
++		if (wifi_irq == 0xffffffff)
++			CMB_STUB_LOG_PR_WARN("wifi_irq is not available\n");
++		/* on -> off */
++		mtk_wcn_cmb_sdio_off(sdio_port_num);
+ 	}
+ 
+ 	return 0;
+diff --git a/drivers/misc/mediatek/connectivity/common/common_main/platform/wmt_plat_alps.c b/drivers/misc/mediatek/connectivity/common/common_main/platform/wmt_plat_alps.c
+index 22b3ff92d..8503d8226 100644
+--- a/drivers/misc/mediatek/connectivity/common/common_main/platform/wmt_plat_alps.c
++++ b/drivers/misc/mediatek/connectivity/common/common_main/platform/wmt_plat_alps.c
+@@ -630,10 +630,11 @@ INT32 wmt_plat_eirq_ctrl(ENUM_PIN_ID id, ENUM_PIN_STATE state)
+ 							  bgf_irq_num, iret);
+ 					return iret;
+ 				} else {
+-					iret = enable_irq_wake(bgf_irq_num);
+-					if (iret)
+-						WMT_PLAT_PR_ERR("enable irq wake fail,irq_no(%d),iret(%d)\n",
+-							bgf_irq_num, iret);
++					/*
++					 * ArmDeck/MTK: keep the BGF/wifi IRQ out of
++					 * wakeup sources; MT6785 deep suspend only
++					 * allows RTC + power key wakeup.
++					 */
+ 					iret = 0;
+ 				}
+ 			} else {
+diff --git a/drivers/misc/mediatek/connectivity/common/debug_utility/connsys_debug_utility.c b/drivers/misc/mediatek/connectivity/common/debug_utility/connsys_debug_utility.c
+index 688853f51..1348a7b07 100644
+--- a/drivers/misc/mediatek/connectivity/common/debug_utility/connsys_debug_utility.c
++++ b/drivers/misc/mediatek/connectivity/common/debug_utility/connsys_debug_utility.c
+@@ -804,9 +804,10 @@ static int connlog_eirq_init(const struct connlog_irq_config *irq_config)
+ 	if (iret) {
+ 		pr_err("EINT IRQ(%d) NOT AVAILABLE!!\n", gDev.conn2ApIrqId);
+ 	} else {
+-		iret = enable_irq_wake(gDev.conn2ApIrqId);
+-		if (iret)
+-			pr_err("enable irq wake fail,irq_no(%d),iret(%d)\n", gDev.conn2ApIrqId, iret);
++		/*
++		 * ArmDeck/MTK: keep the CONN_LOG IRQ out of wakeup sources;
++		 * MT6785 deep suspend only allows RTC + power key wakeup.
++		 */
+ 		iret = 0;
+ 	}
+ 
+diff --git a/drivers/misc/mediatek/connectivity/wlan/core/gen4m/os/linux/hif/axi/axi.c b/drivers/misc/mediatek/connectivity/wlan/core/gen4m/os/linux/hif/axi/axi.c
+index fafdcb1a3..06bfdba19 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/core/gen4m/os/linux/hif/axi/axi.c
++++ b/drivers/misc/mediatek/connectivity/wlan/core/gen4m/os/linux/hif/axi/axi.c
+@@ -1152,7 +1152,7 @@ int32_t glBusSetIrq(void *pvData, void *pfnIsr, void *pvCookie)
+ #ifdef CONFIG_OF
+ 	struct device_node *node = NULL;
+ #endif
+-	int ret = 0, en_wake_ret = 0;
++	int ret = 0;
+ 
+ 	ASSERT(pvData);
+ 	if (!pvData)
+@@ -1194,10 +1194,12 @@ int32_t glBusSetIrq(void *pvData, void *pfnIsr, void *pvCookie)
+ 				prHifInfo->u4IrqId, ret);
+ 		goto exit;
+ 	}
+-	en_wake_ret = enable_irq_wake(prHifInfo->u4IrqId);
+-	if (en_wake_ret)
+-		DBGLOG(INIT, INFO, "enable_irq_wake(%u) ERROR(%d)\n",
+-				prHifInfo->u4IrqId, en_wake_ret);
++	/*
++	 * ArmDeck/MTK: do not mark the WLAN IRQ as a wakeup source. MT6785 deep
++	 * suspend only allows RTC + power key wake sources; an armed WLAN IRQ
++	 * triggers irq_pm_handle_wakeup() -> pm_system_wakeup() during suspend,
++	 * aborting deep with "Wakeup pending. Abort CPU freeze".
++	 */
+ #if (CFG_SUPPORT_CONNINFRA == 1)
+ 	ret = request_threaded_irq(prHifInfo->u4IrqId_1,
+ 		mtk_sw_int_top_handler,
+@@ -1211,10 +1213,7 @@ int32_t glBusSetIrq(void *pvData, void *pfnIsr, void *pvCookie)
+ 		goto exit;
+ 	}
+ 
+-	en_wake_ret = enable_irq_wake(prHifInfo->u4IrqId_1);
+-	if (en_wake_ret)
+-		DBGLOG(INIT, INFO, "enable_irq_wake(%u) ERROR(%d)\n",
+-				prHifInfo->u4IrqId_1, en_wake_ret);
++	/* ARMDeck/MTK: keep WLAN IRQ out of system wakeup sources (see above). */
+ #endif
+ 
+ exit:

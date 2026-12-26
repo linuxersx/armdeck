@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Taiji Wayland
+Name[zh_CN]=太极（Wayland）
+Comment=Taiji game library and app launcher (Wayland)
+Comment[zh_CN]=太极游戏库与应用启动器（Wayland）
+Exec=env SDL_GAMECONTROLLER_IGNORE_DEVICES=2020/3001 /bin/sh -c '/usr/local/bin/armdeck-gamepad-profile auto >/dev/null 2>&1 || true; exec /usr/libexec/taiji/taiji-wayland-session'
+TryExec=/usr/libexec/taiji/taiji-wayland-session
+Icon=taiji
+DesktopNames=Taiji

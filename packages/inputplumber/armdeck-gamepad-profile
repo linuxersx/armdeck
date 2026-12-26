@@ -1,0 +1,182 @@
+#!/usr/bin/env bash
+# Switch the virtual controller backend / identity.
+#
+# Profiles (all served by InputPlumber targets now):
+#   switch-pro  real 057E:2009 Switch Pro over uhid with accel/gyro
+#   xbox360     InputPlumber xb360 target (045e:0b12, evdev, no gyro)
+#   ps5         InputPlumber ds5-edge target (054c:0ce6, gyro)
+#
+# Intended to be callable from a desktop/UI as the armdeck user; it re-executes
+# itself through passwordless sudo when needed.
+set -euo pipefail
+
+SELF=/usr/local/bin/armdeck-gamepad-profile
+
+usage() {
+	cat <<EOF
+Usage: ${0##*/} [profile]
+       ${0##*/} status
+       ${0##*/} list
+Profiles:
+  auto        按 DTB gamepad-layout 选择：nintendo/默认→switch-pro，xbox→xbox360
+  deck-uhid   Valve Steam Deck Controller  28de:12f0  uhid  (带陀螺仪)
+  switch-pro  Nintendo Switch Pro          057e:2009  uhid  (带陀螺仪)
+  xbox360     Xbox 360 Controller          045e:0b12  evdev (无陀螺仪)
+  ps5         DualSense Edge               054c:0ce6  uhid  (带陀螺仪)
+EOF
+}
+
+# 读取 DTB gamepad-layout：nintendo → switch-pro，xbox → xbox360。
+# 没有该属性的旧 DTB 按 compatible 兜底（Odin2 Mini / Portal 系列是 Xbox 布局）。
+detect_model_profile() {
+	local layout="" f v compat
+	for f in $(find /sys/firmware/devicetree/base -name gamepad-layout 2>/dev/null); do
+		v="$(tr -d '\0' < "$f" 2>/dev/null || true)"
+		if [ -n "$v" ]; then
+			layout="$v"
+			break
+		fi
+	done
+	case "$layout" in
+	xbox) echo xbox360 ;;
+	nintendo) echo switch-pro ;;
+	*)
+		compat="$(tr '\0' ' ' < /sys/firmware/devicetree/base/compatible 2>/dev/null || true)"
+		case "$compat" in
+		*ayn,odin2mini*|*ayn,odin2portal*|*ayn,odin3portal*) echo xbox360 ;;
+		*) echo switch-pro ;;
+		esac
+		;;
+	esac
+}
+
+# 找到第一个 CompositeDevice 的 id（掌机通常只有一个）
+device_id() {
+	local id
+	id="$(inputplumber devices list 2>/dev/null |
+		awk -F'│' '/[0-9]/ {
+			gsub(/[^0-9]/, "", $2);
+			if ($2 != "") { print $2; exit }
+		}')"
+	echo "${id:-0}"
+}
+
+has_device() {
+	inputplumber devices list 2>/dev/null | grep -qE '^│ [0-9]+'
+}
+
+wait_device() {
+	local i
+	for i in $(seq 1 40); do
+		has_device && return 0
+		sleep 0.25
+	done
+	return 1
+}
+
+current_targets() {
+	inputplumber device "$(device_id)" targets list 2>/dev/null || true
+}
+
+current_profile() {
+	case "$(current_targets)" in
+	*switch-pro*) echo switch-pro ;;
+	*ds5-edge*)   echo ps5 ;;
+	*xb360*|*xbox-series*) echo xbox360 ;;
+	*deck-uhid*)  echo deck-uhid ;;
+	*) echo unknown ;;
+	esac
+}
+
+use_inputplumber() {
+	# 迁移旧镜像：旧版本默认用独立的 armdeck-switchp，先停掉它并清理它
+	# 写的运行时 udev hide 规则，避免与 InputPlumber 争夺物理手柄。
+	systemctl disable --now armdeck-switchp.service 2>/dev/null || true
+	systemctl enable inputplumber.service >/dev/null 2>&1 || true
+	systemctl enable inputplumber-suspend.service >/dev/null 2>&1 || true
+	systemctl start inputplumber.service 2>/dev/null || true
+	wait_device
+}
+
+case "${1:-status}" in
+status | "")
+	p="$(current_profile)"
+	case "$p" in
+	switch-pro) echo "switch-pro - Nintendo Switch Pro 057e:2009 (InputPlumber uhid, 加速度/陀螺仪)" ;;
+	deck-uhid)  echo "deck-uhid - Valve Steam Deck Controller (InputPlumber deck-uhid, 陀螺仪)" ;;
+	xbox360)    echo "xbox360 - Xbox 360 Controller (xb360, 无陀螺仪)" ;;
+	ps5)        echo "ps5 - DualSense Edge (ds5-edge, 陀螺仪)" ;;
+	*)          echo "unknown (没有运行中的手柄后端)" ;;
+	esac
+	exit 0
+	;;
+list | profiles)
+	printf 'auto        按机型 DTB gamepad-layout 自动选择 switch-pro / xbox360\n'
+	printf 'deck-uhid   Valve Steam Deck Controller 28de:12f0 (InputPlumber uhid, 陀螺仪)\n'
+	printf 'switch-pro  Nintendo Switch Pro 057e:2009 (InputPlumber uhid, 加速度/陀螺仪)\n'
+	printf 'xbox360     Xbox 360 Controller 045e:0b12 (evdev, 无陀螺仪)\n'
+	printf 'ps5         DualSense Edge 054c:0ce6 (uhid, 陀螺仪)\n'
+	exit 0
+	;;
+auto | model | layout)
+	case "$(detect_model_profile)" in
+	xbox360)
+		PROFILE=xbox360
+		TARGETS=(xb360 keyboard mouse)
+		;;
+	*)
+		PROFILE=switch-pro
+		TARGETS=(switch-pro keyboard mouse)
+		;;
+	esac
+	;;
+deck | deck-uhid | steamdeck)
+	PROFILE=deck-uhid
+	# Steam 大屏只暴露 Steam Deck 控制器，不再附加 keyboard/mouse target。
+	TARGETS=(deck-uhid)
+	;;
+switch-pro | switch | nintendo)
+	PROFILE=switch-pro
+	TARGETS=(switch-pro keyboard mouse)
+	;;
+xbox360 | xbox | xbox-series)
+	PROFILE=xbox360
+	TARGETS=(xb360 keyboard mouse)
+	;;
+ps5 | dualsense)
+	PROFILE=ps5
+	TARGETS=(ds5-edge keyboard mouse)
+	;;
+-h | --help | help)
+	usage
+	exit 0
+	;;
+*)
+	usage >&2
+	exit 2
+	;;
+esac
+
+if [ "$(id -u)" -ne 0 ]; then
+	# sudoers allows exactly this root-owned helper without a password.
+	[ -x "$SELF" ] || SELF="$(readlink -f "$0")"
+	exec sudo -n "$SELF" "$@"
+fi
+
+command -v inputplumber >/dev/null 2>&1 || {
+	echo "error: inputplumber not installed" >&2
+	exit 1
+}
+
+if ! use_inputplumber; then
+	echo "error: inputplumber did not expose a device" >&2
+	exit 1
+fi
+
+id="$(device_id)"
+if ! inputplumber device "$id" targets set "${TARGETS[@]}"; then
+	echo "error: inputplumber SetTargetDevices failed (device $id)" >&2
+	exit 1
+fi
+sleep 1
+echo "gamepad profile: $PROFILE (inputplumber device $id: ${TARGETS[0]})"

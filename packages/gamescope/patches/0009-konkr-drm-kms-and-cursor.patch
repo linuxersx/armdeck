@@ -1,0 +1,88 @@
+diff --git a/src/Backends/DRMBackend.cpp b/src/Backends/DRMBackend.cpp
+index 398bfb7..aae3ceb 100644
+--- a/src/Backends/DRMBackend.cpp
++++ b/src/Backends/DRMBackend.cpp
+@@ -1277,7 +1277,37 @@ bool init_drm(struct drm_t *drm, int width, int height, int refresh)
+ 	{
+ 		drm_log.errorf( "'%s' is not a KMS device", drm->device_name );
+ 		wlsession_close_kms();
+-		return -1;
++
++		/* Konkr / MT6785: panvk reports the GPU-only node as primary while the
++		 * display controller is a separate KMS node. Fall back to the first
++		 * KMS-capable card. */
++		drm->fd = -1;
++		for ( int i = 0; i < 8; i++ )
++		{
++			char path[32];
++			snprintf( path, sizeof( path ), "/dev/dri/card%d", i );
++
++			int fd = wlsession_open_kms( path );
++			if ( fd < 0 )
++				continue;
++			if ( !drmIsKMS( fd ) )
++			{
++				close( fd );
++				continue;
++			}
++
++			drm->fd = fd;
++			free( drm->device_name );
++			drm->device_name = strdup( path );
++			drm_log.infof( "falling back to KMS node '%s'", path );
++			break;
++		}
++
++		if ( drm->fd < 0 )
++		{
++			drm_log.errorf( "no KMS device found" );
++			return -1;
++		}
+ 	}
+ 
+ 	if (drmSetClientCap(drm->fd, DRM_CLIENT_CAP_ATOMIC, 1) != 0) {
+@@ -1656,8 +1686,20 @@ gamescope::OwningRc<gamescope::IBackendFb> drm_fbid_from_dmabuf( struct drm_t *d
+ 
+ 		if ( drmModeAddFB2WithModifiers( drm->fd, dma_buf->width, dma_buf->height, dma_buf->format, handles, dma_buf->stride, dma_buf->offset, modifiers, &fb_id, DRM_MODE_FB_MODIFIERS ) != 0 )
+ 		{
+-			drm_log.errorf_errno("drmModeAddFB2WithModifiers failed");
+-			goto out;
++			/* Konkr / MT6785: mediatek-drm 的 cursor 等平面只接受隐式
++			 * modifier，显式 LINEAR(0) 会被 EINVAL 拒绝。线性 buffer 用不带
++			 * modifier 的 AddFB2 再试一次。 */
++			if ( drmModeAddFB2( drm->fd, dma_buf->width, dma_buf->height, dma_buf->format, handles, dma_buf->stride, dma_buf->offset, &fb_id, 0 ) != 0 )
++			{
++				drm_log.errorf_errno("drmModeAddFB2WithModifiers failed, retry without modifiers failed too");
++				drm_log.errorf("  dmabuf: %dx%d format=0x%08x planes=%d modifier=0x%016" PRIX64
++				               " stride0=%u offset0=%u", dma_buf->width, dma_buf->height,
++				               dma_buf->format, dma_buf->n_planes, (uint64_t)dma_buf->modifier,
++				               dma_buf->stride[0], dma_buf->offset[0]);
++				goto out;
++			}
++			drm_log.infof("AddFB2 retried without explicit modifier for %dx%d (0x%08x)",
++			              dma_buf->width, dma_buf->height, dma_buf->format);
+ 		}
+ 	}
+ 	else
+@@ -1669,7 +1711,9 @@ gamescope::OwningRc<gamescope::IBackendFb> drm_fbid_from_dmabuf( struct drm_t *d
+ 		}
+ 	}
+ 
+-	drm_log.debugf("make fbid %u", fb_id);
++	drm_log.infof("make fbid %u (%dx%d format=0x%08x modifier=0x%016" PRIX64 ")",
++	              fb_id, dma_buf->width, dma_buf->height, dma_buf->format,
++	              (uint64_t)dma_buf->modifier);
+ 
+ 	pBackendFb = new gamescope::CDRMFb( fb_id );
+ 
+@@ -3903,6 +3947,10 @@ namespace gamescope
+ 			if ( !pFormat )
+ 				return std::span<const uint64_t>{};
+ 
++			drm_log.infof( "plane modifiers for 0x%08x: %zu entries, first=0x%016" PRIX64,
++			               uDrmFormat, (size_t)pFormat->len,
++			               pFormat->len ? (uint64_t)pFormat->modifiers[0] : UINT64_C(0) );
++
+ 			return std::span<const uint64_t>{ pFormat->modifiers, pFormat->modifiers + pFormat->len };
+ 		}
+ 

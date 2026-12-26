@@ -1,0 +1,70 @@
+#!/bin/sh
+# MinUI 前台 wrapper：设置路径 -> 跑 minui.elf -> 若有 /tmp/next 就执行（游戏/工具）-> 回到 MinUI
+
+# Decky Loader 只属于 Steam 会话；进入 MinUI 前停掉，避免占用数百 MB。
+if command -v systemctl >/dev/null 2>&1; then
+    systemctl stop plugin_loader.service >/dev/null 2>&1 || true
+    systemctl stop armdeck-decky-ui.path >/dev/null 2>&1 || true
+fi
+export PLATFORM=generic
+export SDCARD_PATH=/home/armdeck/minui
+export BIOS_PATH="$SDCARD_PATH/Bios"
+export SAVES_PATH="$SDCARD_PATH/Saves"
+export SYSTEM_PATH="$SDCARD_PATH/.system/$PLATFORM"
+export CORES_PATH="$SYSTEM_PATH/cores"
+export USERDATA_PATH="$SDCARD_PATH/.userdata/$PLATFORM"
+export SHARED_USERDATA_PATH="$SDCARD_PATH/.userdata/shared"
+export LOGS_PATH="$USERDATA_PATH/logs"
+export DATETIME_PATH="$SHARED_USERDATA_PATH/datetime.txt"
+
+export PATH="$SYSTEM_PATH/bin:$PATH"
+export LD_LIBRARY_PATH="$SYSTEM_PATH/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+
+# MinUI 的输入走 evdev；按机型选择虚拟手柄（任天堂布局→switch-pro，
+# Xbox 布局→xbox360），两者都提供 evdev/js，MinUI 可以直接用。
+if [ -x /usr/local/bin/armdeck-gamepad-profile ]; then
+    /usr/local/bin/armdeck-gamepad-profile auto >/dev/null 2>&1 || true
+fi
+
+# MinUI 与游戏之间切换时不要反复 rebind fbcon，避免抢 scanout
+export MINUI_KEEP_CONSOLE=1
+
+mkdir -p "$LOGS_PATH" "$SHARED_USERDATA_PATH/.minui" "$BIOS_PATH" "$SAVES_PATH" "$CORES_PATH"
+
+# Taiji 的 Guide/Home 热键守护进程会把 Home 当成“退出会话”；
+# MinUI 自己用 MENU 键，不需要它。它只随 Taiji 会话启动。
+systemctl --user stop taiji-hotkeyd.service >/dev/null 2>&1 || true
+pkill -f taiji-hotkeyd >/dev/null 2>&1 || true
+
+wait_drm() {
+	i=0
+	while [ "$i" -lt 25 ] && fuser /dev/dri/card0 >/dev/null 2>&1; do
+		sleep 0.2
+		i=$((i + 1))
+	done
+}
+
+EXEC_PATH="/tmp/minui_exec.$(id -u)"
+rm -f /tmp/next
+rm -f "$EXEC_PATH"
+touch "$EXEC_PATH"
+
+while [ -f "$EXEC_PATH" ]; do
+	wait_drm
+	MINUI_EXEC="$EXEC_PATH" minui.elf >>"$LOGS_PATH/minui.txt" 2>&1
+
+	if [ -f /tmp/next ]; then
+		sleep 1
+		wait_drm
+		CMD=$(cat /tmp/next)
+		rm -f /tmp/next
+		eval "$CMD"
+		sleep 1
+		wait_drm
+	fi
+done
+
+# 整个前台会话结束，恢复 fbcon / console
+echo 1 > /sys/class/vtconsole/vtcon1/bind 2>/dev/null
+echo 4 > /proc/sys/kernel/printk 2>/dev/null
+exit 0

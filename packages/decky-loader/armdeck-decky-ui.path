@@ -1,0 +1,10 @@
+[Unit]
+Description=Watch Steam UI changes for Decky Loader compatibility
+
+[Path]
+PathChanged=/home/armdeck/.local/share/Steam/steamui/index.html
+PathChanged=/home/armdeck/.local/share/Steam/steamui/library.js
+Unit=armdeck-decky-ui.service
+
+# 仅随 Steam 会话启动（armdeck-steam-session / armdeck-session-select 管理），
+# 避免非 Steam 会话常驻或触发 Decky 检查。

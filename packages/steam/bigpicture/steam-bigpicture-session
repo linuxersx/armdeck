@@ -1,0 +1,13 @@
+#!/bin/sh
+# Konkr: SDDM「Steam Big Picture (X11)」会话入口。
+# 起一个最小 sway（含 XWayland），由 sway 配置 exec 出 steam -gamepadui。
+set -u
+
+export XDG_CURRENT_DESKTOP=steam
+export XDG_SESSION_TYPE=wayland
+export MOZ_ENABLE_WAYLAND=0
+
+CONFIG="${STEAM_BP_SWAY_CONF:-/etc/taiji/sway-steam.conf}"
+[ -f "$CONFIG" ] || CONFIG="/usr/share/taiji/sway-steam.conf"
+
+exec sway -c "$CONFIG"

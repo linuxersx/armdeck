@@ -1,0 +1,836 @@
+diff -ruN /tmp/ip-base/rootfs/usr/share/inputplumber/schema/composite_device_v1.json /tmp/ip-src/rootfs/usr/share/inputplumber/schema/composite_device_v1.json
+--- a/rootfs/usr/share/inputplumber/schema/composite_device_v1.json	2026-12-17 03:22:31
++++ b/rootfs/usr/share/inputplumber/schema/composite_device_v1.json	2026-12-17 03:17:35
+@@ -60,6 +60,7 @@
+               "keyboard",
+               "gamepad",
+               "hori-steam",
++              "switch-pro",
+               "xb360",
+               "xbox-elite",
+               "xbox-series",
+diff -ruN /tmp/ip-base/rootfs/usr/share/inputplumber/schema/device_profile_v1.json /tmp/ip-src/rootfs/usr/share/inputplumber/schema/device_profile_v1.json
+--- a/rootfs/usr/share/inputplumber/schema/device_profile_v1.json	2026-10-22 06:14:25
++++ b/rootfs/usr/share/inputplumber/schema/device_profile_v1.json	2026-12-17 03:17:35
+@@ -29,6 +29,7 @@
+             "enum": [
+               "deck",
+               "deck-uhid",
++              "switch-pro",
+               "ds5",
+               "ds5-edge",
+               "gamepad",
+diff -ruN /tmp/ip-base/src/input/source/evdev/gamepad.rs /tmp/ip-src/src/input/source/evdev/gamepad.rs
+--- a/src/input/source/evdev/gamepad.rs	2026-12-17 03:22:31
++++ b/src/input/source/evdev/gamepad.rs	2026-12-17 03:17:44
+@@ -128,6 +128,66 @@
+     }
+ }
+ 
++/// Odin3 rsinput sticks can rest with a persistent offset (e.g. left Y -170,
++/// right Y +193).  Steam treats a tilted stick as an active input and discards
++/// Guide button presses ("Guide button skipped due to chording"), so recenter
++/// the rsinput kernel module parameters at startup using the current values.
++fn recenter_rsinput_sticks(axes_info: &HashMap<AbsoluteAxisCode, AbsInfo>) {
++    const STICK_AXES: [(AbsoluteAxisCode, &str); 4] = [
++        (
++            AbsoluteAxisCode::ABS_X,
++            "/sys/module/rsinput/parameters/axis_leftx_center",
++        ),
++        (
++            AbsoluteAxisCode::ABS_Y,
++            "/sys/module/rsinput/parameters/axis_lefty_center",
++        ),
++        (
++            AbsoluteAxisCode::ABS_RX,
++            "/sys/module/rsinput/parameters/axis_rightx_center",
++        ),
++        (
++            AbsoluteAxisCode::ABS_RY,
++            "/sys/module/rsinput/parameters/axis_righty_center",
++        ),
++    ];
++
++    for (axis, path) in STICK_AXES {
++        let Some(info) = axes_info.get(&axis) else {
++            continue;
++        };
++        let Ok(current) = std::fs::read_to_string(path) else {
++            continue; // not an rsinput device
++        };
++        let Ok(current) = current.trim().parse::<i32>() else {
++            continue;
++        };
++        if current != 0 {
++            continue; // already calibrated by a previous run
++        }
++        let min = info.minimum();
++        let max = info.maximum();
++        if max <= min {
++            continue;
++        }
++        let mid = (min + max) / 2;
++        let half = (max - min) / 2;
++        let value = info.value();
++        let offset = value - mid;
++        // Ignore small offsets (inside the rsinput deadzone) and large values
++        // caused by a stick being held during startup.
++        if offset.abs() > 70 && offset.abs() <= half * 35 / 100 {
++            let correction = mid - value;
++            match std::fs::write(path, format!("{correction}\n")) {
++                Ok(()) => log::info!(
++                    "Recentered rsinput {axis:?}: value {value} -> 0 (center={correction})"
++                ),
++                Err(e) => log::warn!("Failed to write rsinput center {path}: {e}"),
++            }
++        }
++    }
++}
++
+ impl GamepadEventDevice {
+     /// Create a new [Gamepad] source device from the given udev info
+     pub fn new(
+@@ -152,6 +212,8 @@
+             log::trace!("Found info: {:?}", info);
+             axes_info.insert(axis, info);
+         }
++
++        recenter_rsinput_sticks(&axes_info);
+ 
+         // Create an event translator if a capability map was given
+         let translator = capability_map.map(|map| EventTranslator::new(&map, axes_info.clone()));
+diff -ruN /tmp/ip-base/src/input/target/mod.rs /tmp/ip-src/src/input/target/mod.rs
+--- a/src/input/target/mod.rs	2026-10-22 06:14:25
++++ b/src/input/target/mod.rs	2026-12-17 03:17:35
+@@ -8,6 +8,7 @@
+ pub mod mouse;
+ pub mod steam_deck;
+ pub mod steam_deck_uhid;
++pub mod switch_pro;
+ pub mod touchpad;
+ pub mod touchscreen;
+ pub mod ultimate_2;
+@@ -26,6 +27,7 @@
+ use debug::DebugDevice;
+ use horipad_steam::HoripadSteamDevice;
+ use steam_deck_uhid::SteamDeckUhidDevice;
++use switch_pro::SwitchProDevice;
+ use thiserror::Error;
+ use tokio::{
+     sync::mpsc::{self, error::TryRecvError},
+@@ -185,6 +187,11 @@
+                 device_class: TargetDeviceClass::Gamepad,
+             },
+             TargetDeviceTypeId {
++                id: "switch-pro",
++                name: "Nintendo Co., Ltd. Pro Controller",
++                device_class: TargetDeviceClass::Gamepad,
++            },
++            TargetDeviceTypeId {
+                 id: "ds5",
+                 name: "Sony Interactive Entertainment DualSense Wireless Controller",
+                 device_class: TargetDeviceClass::Gamepad,
+@@ -798,6 +805,7 @@
+     Mouse(TargetDriver<MouseDevice>),
+     SteamDeck(TargetDriver<SteamDeckDevice>),
+     SteamDeckUhid(TargetDriver<SteamDeckUhidDevice>),
++    SwitchPro(TargetDriver<SwitchProDevice>),
+     Touchpad(TargetDriver<TouchpadDevice>),
+     Touchscreen(TargetDriver<TouchscreenDevice>),
+     Ultimate2Wireless(TargetDriver<Ultimate2WirelessDevice>),
+@@ -841,6 +849,15 @@
+                 let driver = TargetDriver::new_with_options(id, device, dbus, options);
+                 Ok(Self::SteamDeckUhid(driver))
+             }
++            "switch-pro" | "switch" => {
++                let device = SwitchProDevice::new()?;
++                let options = TargetDriverOptions {
++                    poll_rate: Duration::from_millis(4),
++                    buffer_size: 2048,
++                };
++                let driver = TargetDriver::new_with_options(id, device, dbus, options);
++                Ok(Self::SwitchPro(driver))
++            }
+             "ds5" | "ds5-usb" | "ds5-bt" | "ds5-edge" | "ds5-edge-usb" | "ds5-edge-bt" => {
+                 let hw = match id.as_str() {
+                     "ds5" | "ds5-usb" => DualSenseHardware::new(
+@@ -960,6 +977,7 @@
+             TargetDevice::Mouse(_) => vec!["mouse".try_into().unwrap()],
+             TargetDevice::SteamDeck(_) => vec!["deck".try_into().unwrap()],
+             TargetDevice::SteamDeckUhid(_) => vec!["deck-uhid".try_into().unwrap()],
++            TargetDevice::SwitchPro(_) => vec!["switch-pro".try_into().unwrap()],
+             TargetDevice::Touchpad(_) => vec!["touchpad".try_into().unwrap()],
+             TargetDevice::Touchscreen(_) => vec!["touchscreen".try_into().unwrap()],
+             TargetDevice::XBoxController(_) => {
+@@ -987,6 +1005,7 @@
+             TargetDevice::Mouse(device) => Some(device.client()),
+             TargetDevice::SteamDeck(device) => Some(device.client()),
+             TargetDevice::SteamDeckUhid(device) => Some(device.client()),
++            TargetDevice::SwitchPro(device) => Some(device.client()),
+             TargetDevice::Touchpad(device) => Some(device.client()),
+             TargetDevice::Touchscreen(device) => Some(device.client()),
+             TargetDevice::XBoxController(device) => Some(device.client()),
+@@ -1007,6 +1026,7 @@
+             TargetDevice::Mouse(device) => device.run().await,
+             TargetDevice::SteamDeck(device) => device.run().await,
+             TargetDevice::SteamDeckUhid(device) => device.run().await,
++            TargetDevice::SwitchPro(device) => device.run().await,
+             TargetDevice::Touchpad(device) => device.run().await,
+             TargetDevice::Touchscreen(device) => device.run().await,
+             TargetDevice::XBoxController(device) => device.run().await,
+diff -ruN /tmp/ip-base/src/input/target/switch_pro.rs /tmp/ip-src/src/input/target/switch_pro.rs
+--- a/src/input/target/switch_pro.rs	1970-01-01 08:00:00
++++ b/src/input/target/switch_pro.rs	2026-12-17 03:22:47
+@@ -0,0 +1,651 @@
++//! Emulates a Nintendo Switch Pro Controller (057e:2009) as a target input
++//! device using uhid. Ported from ArmDeck's armdeck-switchp daemon so the
++//! Switch Pro backend runs inside InputPlumber as a regular target.
++use std::{
++    error::Error,
++    fmt::Debug,
++    fs::File,
++    time::{Duration, Instant},
++};
++
++use uhid_virt::{Bus, CreateParams, StreamError, UHIDDevice};
++
++use crate::input::{
++    capability::{Capability, Gamepad, GamepadAxis, GamepadButton, GamepadTrigger, Source},
++    composite_device::client::CompositeDeviceClient,
++    event::{native::NativeEvent, value::InputValue},
++    output_capability::OutputCapability,
++    output_event::OutputEvent,
++};
++
++use super::{InputError, OutputError, TargetInputDevice, TargetOutputDevice};
++
++const VID: u16 = 0x057e;
++const PID: u16 = 0x2009;
++
++// Switch Pro 0x30 full input report, button/stick/IMU layout, report IDs
++// 0x01/0x10/0x21/0x30/0x80/0x81/0x82.
++const REPORT_DESCRIPTOR: &[u8] = &[
++    0x05, 0x01, 0x15, 0x00, 0x09, 0x04, 0xa1, 0x01, 0x85, 0x30, 0x05, 0x01,
++    0x05, 0x09, 0x19, 0x01, 0x29, 0x0a, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01,
++    0x95, 0x0a, 0x55, 0x00, 0x65, 0x00, 0x81, 0x02, 0x05, 0x09, 0x19, 0x0b,
++    0x29, 0x0e, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x04, 0x81, 0x02,
++    0x75, 0x01, 0x95, 0x02, 0x81, 0x03, 0x0b, 0x01, 0x00, 0x01, 0x00, 0xa1,
++    0x00, 0x0b, 0x30, 0x00, 0x01, 0x00, 0x0b, 0x31, 0x00, 0x01, 0x00, 0x0b,
++    0x32, 0x00, 0x01, 0x00, 0x0b, 0x35, 0x00, 0x01, 0x00, 0x15, 0x00, 0x27,
++    0xff, 0xff, 0x00, 0x00, 0x75, 0x10, 0x95, 0x04, 0x81, 0x02, 0xc0, 0x0b,
++    0x39, 0x00, 0x01, 0x00, 0x15, 0x00, 0x25, 0x07, 0x35, 0x00, 0x46, 0x3b,
++    0x01, 0x65, 0x14, 0x75, 0x04, 0x95, 0x01, 0x81, 0x02, 0x05, 0x09, 0x19,
++    0x0f, 0x29, 0x12, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x04, 0x81,
++    0x02, 0x75, 0x08, 0x95, 0x34, 0x81, 0x03, 0x06, 0x00, 0xff, 0x85, 0x21,
++    0x09, 0x01, 0x75, 0x08, 0x95, 0x3f, 0x81, 0x03, 0x85, 0x81, 0x09, 0x02,
++    0x75, 0x08, 0x95, 0x3f, 0x81, 0x03, 0x85, 0x01, 0x09, 0x03, 0x75, 0x08,
++    0x95, 0x3f, 0x91, 0x83, 0x85, 0x10, 0x09, 0x04, 0x75, 0x08, 0x95, 0x3f,
++    0x91, 0x83, 0x85, 0x80, 0x09, 0x05, 0x75, 0x08, 0x95, 0x3f, 0x91, 0x83,
++    0x85, 0x82, 0x09, 0x06, 0x75, 0x08, 0x95, 0x3f, 0x91, 0x83, 0xc0,
++];
++
++const REPORT_INTERVAL: Duration = Duration::from_millis(8);
++
++fn clamp_i16(v: f64) -> i16 {
++    if v.is_nan() {
++        0
++    } else {
++        v.round().clamp(i16::MIN as f64, i16::MAX as f64) as i16
++    }
++}
++
++fn axis_to_12(value: f64, invert: bool) -> u16 {
++    let v = if invert { -value } else { value };
++    let v = v.clamp(-1.0, 1.0);
++    let scaled = if v >= 0.0 {
++        2048.0 + v * 2047.0
++    } else {
++        2048.0 + v * 2048.0
++    };
++    scaled.round().clamp(0.0, 4095.0) as u16
++}
++
++#[derive(Debug, Default, Clone)]
++struct Imu {
++    accel: [f64; 3],
++    gyro: [f64; 3],
++}
++
++/// 决定 capability 按键如何填进 Switch Pro 0x30 报告的 A/B/X/Y 位。
++/// capability map 按丝印透传（A=BTN_SOUTH、B=BTN_EAST、X=BTN_NORTH、
++/// Y=BTN_WEST），Switch Pro 0x30 的 X/Y 位与 capability 位置命名相反，
++/// 这里翻转 XY 保持虚拟 Switch Pro 的丝印语义；只有旧机型 Odin2 Mini
++/// 保留原有兼容分支。
++fn detect_layout() -> (bool, bool) {
++    let raw = std::fs::read("/sys/firmware/devicetree/base/compatible").unwrap_or_default();
++    let compat: Vec<&str> = raw
++        .split(|&b| b == 0)
++        .filter_map(|s| std::str::from_utf8(s).ok())
++        .collect();
++    if compat.iter().any(|s| *s == "ayn,odin2mini") {
++        // 旧 DTB 未按丝印上报（Xbox 位置布局），保持旧行为。
++        (true, true)
++    } else if compat.iter().any(|s| *s == "ayn,thor") {
++        // 旧 DTB 未按丝印上报（任天堂位置布局），保持旧行为。
++        (false, false)
++    } else {
++        // KPA / Air Mini / Odin2 / Odin2 Portal / Odin3 / Odin3 Portal：
++        // capability map 按丝印标签透传（BTN_NORTH→North、BTN_WEST→West），
++        // Switch Pro 0x30 的 X/Y 位与输入的位置命名相反，这里翻转 XY 以保持
++        // 太极/MinUI 里虚拟 Switch Pro 的丝印语义不变。
++        (true, true)
++    }
++}
++
++pub struct SwitchProDevice {
++    device: UHIDDevice<File>,
++    // Report 0x30 bytes 3, 4, 5 (without ZL/ZR/hat bits that we merge at emit time)
++    btn3: u8,
++    btn4: u8,
++    btn5: u8,
++    // Hat bits are kept separately so simultaneous directions work.
++    dpad_up: bool,
++    dpad_down: bool,
++    dpad_left: bool,
++    dpad_right: bool,
++    // 12-bit sticks: lx, ly, rx, ry, centered at 2048.
++    stick12: [u16; 4],
++    imu: Imu,
++    seq: u8,
++    streaming: bool,
++    last_reply: [u8; 49],
++    rumble_on: bool,
++    last_send: Instant,
++    reported_log: bool,
++    flip_ab: bool,
++    flip_xy: bool,
++}
++
++impl SwitchProDevice {
++    pub fn new() -> Result<Self, Box<dyn Error>> {
++        let device = UHIDDevice::create(CreateParams {
++            name: String::from("Nintendo Switch Pro Controller"),
++            phys: String::from("usb-0000:00:14.0-1/input0"),
++            uniq: String::from("72:98:49:7f:03:00"),
++            bus: Bus::USB,
++            vendor: VID as u32,
++            product: PID as u32,
++            version: 0x0001,
++            country: 0,
++            rd_data: REPORT_DESCRIPTOR.to_vec(),
++        })?;
++        let (flip_ab, flip_xy) = detect_layout();
++        log::info!(
++            "Created virtual Switch Pro Controller target (057e:2009, flip_ab={flip_ab}, flip_xy={flip_xy})"
++        );
++        Ok(Self {
++            device,
++            btn3: 0,
++            btn4: 0,
++            btn5: 0,
++            dpad_up: false,
++            dpad_down: false,
++            dpad_left: false,
++            dpad_right: false,
++            stick12: [2048; 4],
++            imu: Imu::default(),
++            seq: 0,
++            streaming: false,
++            last_reply: [0u8; 49],
++            rumble_on: false,
++            last_send: Instant::now(),
++            reported_log: false,
++            flip_ab,
++            flip_xy,
++        })
++    }
++
++    fn send_input(&mut self, data: &[u8]) -> std::io::Result<()> {
++        self.device.write(data).map(|_| ())
++    }
++
++    fn send_usb_ack(&mut self, cmd: u8) -> std::io::Result<()> {
++        self.send_input(&[0x81, cmd])
++    }
++
++    fn send_subcmd_ack(
++        &mut self,
++        sub: u8,
++        data: &[u8],
++        ack: u8,
++    ) -> std::io::Result<()> {
++        let mut r = [0u8; 49];
++        r[0] = 0x21;
++        r[1] = self.seq;
++        self.seq = self.seq.wrapping_add(1);
++        r[2] = 0x80;
++        r[12] = 0x00;
++        r[13] = ack;
++        r[14] = sub;
++        let len = data.len().min(34);
++        r[15..15 + len].copy_from_slice(&data[..len]);
++        self.send_input(&r)?;
++        self.last_reply = r;
++        Ok(())
++    }
++
++    fn handle_subcmd(&mut self, d: &[u8]) -> Result<(), Box<dyn Error>> {
++        if d.len() < 11 {
++            return Ok(());
++        }
++        let sub = d[10];
++        match sub {
++            0x02 => {
++                let info = [
++                    0x03, 0x48, 0x03, 0x02, 0x72, 0x98, 0x49, 0x7f, 0x03, 0x00,
++                    0x01, 0x01,
++                ];
++                self.send_subcmd_ack(sub, &info, 0x82)?;
++            }
++            0x03 => {
++                self.send_subcmd_ack(sub, &[0x00], 0x80)?;
++                if d.len() >= 12 && d[11] == 0x30 {
++                    self.streaming = true;
++                    log::info!("Switch Pro target: input report mode 0x30 enabled");
++                }
++            }
++            0x40 | 0x41 | 0x48 | 0x30 | 0x31 | 0x38 | 0x50 => {
++                self.send_subcmd_ack(sub, &[0x00], 0x80)?;
++            }
++            0x10 => {
++                let mut out = [0u8; 34];
++                if d.len() >= 16 {
++                    out[..5].copy_from_slice(&d[11..16]);
++                }
++                // 0x603d/0x6046: left/right stick factory calibration.
++                // All-zero makes hid-nintendo fall back to center=2000 while
++                // our neutral is 2048, causing both sticks to bias.
++                if out[0] == 0x3d && out[1] == 0x60 {
++                    let left_cal = [
++                        0xdc, 0xc5, 0x5c, 0x00, 0x08, 0x80, 0xdc, 0xc5, 0x5c,
++                    ];
++                    out[5..14].copy_from_slice(&left_cal);
++                } else if out[0] == 0x46 && out[1] == 0x60 {
++                    let right_cal = [
++                        0x00, 0x08, 0x80, 0xdc, 0xc5, 0x5c, 0xdc, 0xc5, 0x5c,
++                    ];
++                    out[5..14].copy_from_slice(&right_cal);
++                }
++                // 0x6020: IMU factory calibration (default scale).
++                if out[0] == 0x20 && out[1] == 0x60 && out[4] >= 0x18 {
++                    let imu_cal = [
++                        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40,
++                        0x00, 0x40, 0x00, 0x40, 0x00, 0x00, 0x00, 0x00,
++                        0x00, 0x00, 0x3b, 0x34, 0x3b, 0x34, 0x3b, 0x34,
++                    ];
++                    out[5..29].copy_from_slice(&imu_cal);
++                }
++                self.send_subcmd_ack(sub, &out, 0x90)?;
++            }
++            _ => {
++                self.send_subcmd_ack(sub, &[0x03], 0x80)?;
++            }
++        }
++        Ok(())
++    }
++
++    fn rumble_event(&mut self, data: &[u8]) -> Option<OutputEvent> {
++        if data.len() < 8 {
++            return None;
++        }
++        const NEUTRAL: [u8; 8] = [0x00, 0x01, 0x40, 0x40, 0x00, 0x01, 0x40, 0x40];
++        let zero = [0u8; 8];
++        let on = data[..8] != NEUTRAL && data[..8] != zero;
++        if on == self.rumble_on {
++            return None;
++        }
++        self.rumble_on = on;
++        let magnitude = if on { u16::MAX } else { 0 };
++        Some(OutputEvent::GenericRumble {
++            weak_magnitude: magnitude,
++            strong_magnitude: magnitude,
++        })
++    }
++
++    fn handle_output(&mut self, data: Vec<u8>) -> Result<Vec<OutputEvent>, Box<dyn Error>> {
++        let mut events = Vec::new();
++        let Some(&report_id) = data.first() else {
++            return Ok(events);
++        };
++        let sz = data.len();
++        match report_id {
++            0x80 => {
++                if sz >= 2 && (data[1] == 0x02 || data[1] == 0x03) {
++                    self.send_usb_ack(data[1])?;
++                }
++            }
++            0x01 => {
++                if sz >= 10 {
++                    if let Some(ev) = self.rumble_event(&data[2..10]) {
++                        events.push(ev);
++                    }
++                }
++                self.handle_subcmd(&data)?;
++            }
++            0x10 => {
++                if sz >= 10 {
++                    if let Some(ev) = self.rumble_event(&data[2..10]) {
++                        events.push(ev);
++                    }
++                }
++            }
++            _ => {}
++        }
++        Ok(events)
++    }
++
++    fn build_report_30(&mut self) -> [u8; 49] {
++        let mut r = [0u8; 49];
++        r[0] = 0x30;
++        r[1] = self.seq;
++        self.seq = self.seq.wrapping_add(1);
++        r[2] = 0x80;
++        r[3] = self.btn3;
++        r[4] = self.btn4;
++        r[5] = self.btn5;
++        if self.dpad_up {
++            r[5] |= 0x02;
++        }
++        if self.dpad_down {
++            r[5] |= 0x01;
++        }
++        if self.dpad_left {
++            r[5] |= 0x08;
++        }
++        if self.dpad_right {
++            r[5] |= 0x04;
++        }
++        let [lx, ly, rx, ry] = self.stick12;
++        r[6] = (lx & 0xff) as u8;
++        r[7] = (((lx >> 8) & 0x0f) | ((ly & 0x0f) << 4)) as u8;
++        r[8] = ((ly >> 4) & 0xff) as u8;
++        r[9] = (rx & 0xff) as u8;
++        r[10] = (((rx >> 8) & 0x0f) | ((ry & 0x0f) << 4)) as u8;
++        r[11] = ((ry >> 4) & 0xff) as u8;
++
++        let accel = [
++            clamp_i16(self.imu.accel[0] / 9.80665 * 4096.0),
++            clamp_i16(self.imu.accel[1] / 9.80665 * 4096.0),
++            clamp_i16(self.imu.accel[2] / 9.80665 * 4096.0),
++        ];
++        let gyro = [
++            clamp_i16(self.imu.gyro[0] * 57.29577951308232 * 16.384),
++            clamp_i16(self.imu.gyro[1] * 57.29577951308232 * 16.384),
++            clamp_i16(self.imu.gyro[2] * 57.29577951308232 * 16.384),
++        ];
++        let mut accel_x = accel[0] as i32;
++        for frame in 0..3 {
++            accel_x += frame as i32; // avoid three identical IMU frames being dropped
++            let base = 13 + frame * 12;
++            let values = [
++                clamp_i16(accel_x as f64),
++                accel[1],
++                accel[2],
++                gyro[0],
++                gyro[1],
++                gyro[2],
++            ];
++            for (i, value) in values.iter().enumerate() {
++                r[base + i * 2..base + i * 2 + 2].copy_from_slice(&value.to_le_bytes());
++            }
++        }
++        r
++    }
++
++    fn update_state(&mut self, event: NativeEvent) {
++        let value = event.get_value();
++        match event.as_capability() {
++            Capability::Gamepad(Gamepad::Button(btn)) => {
++                let pressed = event.pressed();
++                match btn {
++                    // Switch report is Nintendo-labelled: bottom is B, right is A,
++                    // top is X, left is Y. Capability names follow position.
++                    GamepadButton::South => set_bit(
++                        &mut self.btn3,
++                        if self.flip_ab { 0x08 } else { 0x04 },
++                        pressed,
++                    ),
++                    GamepadButton::East => set_bit(
++                        &mut self.btn3,
++                        if self.flip_ab { 0x04 } else { 0x08 },
++                        pressed,
++                    ),
++                    GamepadButton::North => set_bit(
++                        &mut self.btn3,
++                        if self.flip_xy { 0x02 } else { 0x01 },
++                        pressed,
++                    ),
++                    GamepadButton::West => set_bit(
++                        &mut self.btn3,
++                        if self.flip_xy { 0x01 } else { 0x02 },
++                        pressed,
++                    ),
++                    GamepadButton::Select => set_bit(&mut self.btn4, 0x01, pressed),
++                    GamepadButton::Start => set_bit(&mut self.btn4, 0x02, pressed),
++                    GamepadButton::RightStick => set_bit(&mut self.btn4, 0x04, pressed),
++                    GamepadButton::LeftStick => set_bit(&mut self.btn4, 0x08, pressed),
++                    GamepadButton::Guide => set_bit(&mut self.btn4, 0x10, pressed),
++                    // Odin3 BTN_BACK is exposed as QuickAccess by rsinput1;
++                    // keep it as the Switch Capture/screenshot button, matching
++                    // the previous switchp behavior.
++                    GamepadButton::QuickAccess | GamepadButton::Screenshot => {
++                        set_bit(&mut self.btn4, 0x20, pressed)
++                    }
++                    GamepadButton::LeftBumper => set_bit(&mut self.btn5, 0x40, pressed),
++                    GamepadButton::RightBumper => set_bit(&mut self.btn3, 0x40, pressed),
++                    GamepadButton::LeftTrigger => set_bit(&mut self.btn5, 0x80, pressed),
++                    GamepadButton::RightTrigger => set_bit(&mut self.btn3, 0x80, pressed),
++                    GamepadButton::DPadUp => self.dpad_up = pressed,
++                    GamepadButton::DPadDown => self.dpad_down = pressed,
++                    GamepadButton::DPadLeft => self.dpad_left = pressed,
++                    GamepadButton::DPadRight => self.dpad_right = pressed,
++                    _ => {}
++                }
++            }
++            Capability::Gamepad(Gamepad::Trigger(trigger)) => {
++                if let InputValue::Float(value) = value {
++                    let pressed = value > 0.5;
++                    match trigger {
++                        GamepadTrigger::LeftTrigger => {
++                            set_bit(&mut self.btn5, 0x80, pressed)
++                        }
++                        GamepadTrigger::RightTrigger => {
++                            set_bit(&mut self.btn3, 0x80, pressed)
++                        }
++                        _ => {}
++                    }
++                }
++            }
++            Capability::Gamepad(Gamepad::Axis(axis)) => match axis {
++                GamepadAxis::LeftStick => {
++                    if let InputValue::Vector2 { x, y } = value {
++                        if let Some(x) = x {
++                            self.stick12[0] = axis_to_12(x, false);
++                        }
++                        if let Some(y) = y {
++                            self.stick12[1] = axis_to_12(y, true);
++                        }
++                    }
++                }
++                GamepadAxis::RightStick => {
++                    if let InputValue::Vector2 { x, y } = value {
++                        if let Some(x) = x {
++                            self.stick12[2] = axis_to_12(x, false);
++                        }
++                        if let Some(y) = y {
++                            self.stick12[3] = axis_to_12(y, true);
++                        }
++                    }
++                }
++                GamepadAxis::Hat0 => {
++                    if let InputValue::Vector2 { x, y } = value {
++                        if let Some(x) = x {
++                            self.dpad_left = x < 0.0;
++                            self.dpad_right = x > 0.0;
++                        }
++                        if let Some(y) = y {
++                            self.dpad_up = y < 0.0;
++                            self.dpad_down = y > 0.0;
++                        }
++                    }
++                }
++                _ => {}
++            },
++            Capability::Gyroscope(_) => {
++                if let InputValue::Vector3 { x, y, z } = value {
++                    if let Some(v) = x {
++                        self.imu.gyro[0] = v;
++                    }
++                    if let Some(v) = y {
++                        self.imu.gyro[1] = v;
++                    }
++                    if let Some(v) = z {
++                        self.imu.gyro[2] = v;
++                    }
++                }
++            }
++            Capability::Accelerometer(_) => {
++                if let InputValue::Vector3 { x, y, z } = value {
++                    if let Some(v) = x {
++                        self.imu.accel[0] = v;
++                    }
++                    if let Some(v) = y {
++                        self.imu.accel[1] = v;
++                    }
++                    if let Some(v) = z {
++                        self.imu.accel[2] = v;
++                    }
++                }
++            }
++            _ => {}
++        }
++    }
++}
++
++fn set_bit(byte: &mut u8, bit: u8, pressed: bool) {
++    if pressed {
++        *byte |= bit;
++    } else {
++        *byte &= !bit;
++    }
++}
++
++impl TargetInputDevice for SwitchProDevice {
++    fn write_event(&mut self, event: NativeEvent) -> Result<(), InputError> {
++        log::trace!("SwitchPro event: {event:?}");
++        self.update_state(event);
++        Ok(())
++    }
++
++    fn get_capabilities(&self) -> Result<Vec<Capability>, InputError> {
++        Ok(vec![
++            Capability::Accelerometer(Source::Center),
++            Capability::Gyroscope(Source::Center),
++            Capability::Gamepad(Gamepad::Axis(GamepadAxis::LeftStick)),
++            Capability::Gamepad(Gamepad::Axis(GamepadAxis::RightStick)),
++            Capability::Gamepad(Gamepad::Axis(GamepadAxis::Hat0)),
++            Capability::Gamepad(Gamepad::Trigger(GamepadTrigger::LeftTrigger)),
++            Capability::Gamepad(Gamepad::Trigger(GamepadTrigger::RightTrigger)),
++            Capability::Gamepad(Gamepad::Button(GamepadButton::South)),
++            Capability::Gamepad(Gamepad::Button(GamepadButton::East)),
++            Capability::Gamepad(Gamepad::Button(GamepadButton::North)),
++            Capability::Gamepad(Gamepad::Button(GamepadButton::West)),
++            Capability::Gamepad(Gamepad::Button(GamepadButton::Start)),
++            Capability::Gamepad(Gamepad::Button(GamepadButton::Select)),
++            Capability::Gamepad(Gamepad::Button(GamepadButton::Guide)),
++            Capability::Gamepad(Gamepad::Button(GamepadButton::QuickAccess)),
++            Capability::Gamepad(Gamepad::Button(GamepadButton::Screenshot)),
++            Capability::Gamepad(Gamepad::Button(GamepadButton::DPadUp)),
++            Capability::Gamepad(Gamepad::Button(GamepadButton::DPadDown)),
++            Capability::Gamepad(Gamepad::Button(GamepadButton::DPadLeft)),
++            Capability::Gamepad(Gamepad::Button(GamepadButton::DPadRight)),
++            Capability::Gamepad(Gamepad::Button(GamepadButton::LeftBumper)),
++            Capability::Gamepad(Gamepad::Button(GamepadButton::RightBumper)),
++            Capability::Gamepad(Gamepad::Button(GamepadButton::LeftTrigger)),
++            Capability::Gamepad(Gamepad::Button(GamepadButton::RightTrigger)),
++            Capability::Gamepad(Gamepad::Button(GamepadButton::LeftStick)),
++            Capability::Gamepad(Gamepad::Button(GamepadButton::RightStick)),
++            Capability::Gamepad(Gamepad::Button(GamepadButton::LeftPaddle1)),
++            Capability::Gamepad(Gamepad::Button(GamepadButton::LeftPaddle2)),
++            Capability::Gamepad(Gamepad::Button(GamepadButton::RightPaddle1)),
++            Capability::Gamepad(Gamepad::Button(GamepadButton::RightPaddle2)),
++        ])
++    }
++
++    fn on_composite_device_attached(
++        &mut self,
++        _device: CompositeDeviceClient,
++    ) -> Result<(), InputError> {
++        Ok(())
++    }
++
++    fn stop(&mut self) -> Result<(), InputError> {
++        let _ = self.device.destroy();
++        Ok(())
++    }
++
++    fn clear_state(&mut self) {
++        self.btn3 = 0;
++        self.btn4 = 0;
++        self.btn5 = 0;
++        self.dpad_up = false;
++        self.dpad_down = false;
++        self.dpad_left = false;
++        self.dpad_right = false;
++        self.stick12 = [2048; 4];
++        self.imu = Imu::default();
++    }
++}
++
++impl TargetOutputDevice for SwitchProDevice {
++    fn poll(
++        &mut self,
++        _composite_device: &Option<CompositeDeviceClient>,
++    ) -> Result<Vec<OutputEvent>, OutputError> {
++        let mut output_events = Vec::new();
++
++        // Drain all pending UHID events, but keep the loop bounded so a
++        // chatty kernel can't starve the periodic input report.
++        for _ in 0..32 {
++            match self.device.read() {
++                Ok(event) => match event {
++                    uhid_virt::OutputEvent::Start { dev_flags: _ } => {}
++                    uhid_virt::OutputEvent::Stop => {
++                        self.streaming = false;
++                    }
++                    uhid_virt::OutputEvent::Open => {}
++                    uhid_virt::OutputEvent::Close => {}
++                    uhid_virt::OutputEvent::Output { data } => {
++                        match self.handle_output(data) {
++                            Ok(mut events) => output_events.append(&mut events),
++                            Err(e) => {
++                                log::warn!("Switch Pro output error: {e:?}");
++                            }
++                        }
++                    }
++                    uhid_virt::OutputEvent::GetReport {
++                        id,
++                        report_number,
++                        report_type: _,
++                    } => {
++                        let data = if report_number == 0x02 {
++                            self.last_reply.to_vec()
++                        } else {
++                            Vec::new()
++                        };
++                        if let Err(e) = self.device.write_get_report_reply(id, 0, data) {
++                            log::warn!("Switch Pro get report reply failed: {e:?}");
++                        }
++                    }
++                    uhid_virt::OutputEvent::SetReport { id, .. } => {
++                        if let Err(e) = self.device.write_set_report_reply(id, 0) {
++                            log::warn!("Switch Pro set report reply failed: {e:?}");
++                        }
++                    }
++                },
++                Err(StreamError::Io(_)) => break,
++                Err(StreamError::UnknownEventType(e)) => {
++                    log::debug!("Switch Pro unknown UHID event: {e:?}");
++                    break;
++                }
++            }
++        }
++
++        if self.streaming && self.last_send.elapsed() >= REPORT_INTERVAL {
++            let report = self.build_report_30();
++            if let Err(e) = self.send_input(&report) {
++                return Err(OutputError::DeviceError(format!(
++                    "Failed to write Switch Pro input report: {e:?}"
++                )));
++            }
++            self.last_send = Instant::now();
++            if !self.reported_log {
++                self.reported_log = true;
++                log::info!("Switch Pro target: streaming 0x30 reports");
++            }
++        }
++
++        Ok(output_events)
++    }
++
++    fn get_output_capabilities(&self) -> Result<Vec<OutputCapability>, OutputError> {
++        Ok(vec![OutputCapability::ForceFeedback])
++    }
++}
++
++impl Debug for SwitchProDevice {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.debug_struct("SwitchProDevice")
++            .field("btn3", &self.btn3)
++            .field("btn4", &self.btn4)
++            .field("btn5", &self.btn5)
++            .field("stick12", &self.stick12)
++            .field("streaming", &self.streaming)
++            .finish()
++    }
++}

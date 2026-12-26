@@ -1,0 +1,33 @@
+# Konkr Pocket Advance (KPA, MTK6785) — ArmDeck InputPlumber config
+#
+# 物理手柄是 gpio-keys-polled，有按键 + 震动（FF 在同一设备）。
+# 没有摇杆、没有陀螺仪。统一由 InputPlumber 提供 target：
+# 默认只暴露 deck-uhid（Steam Deck 控制器）；Steam 大屏会话保持 deck-uhid，
+# 太极/MinUI/picker 会话入口通过 armdeck-gamepad-profile auto 按机型切换，
+# 也支持手动 xbox360 / ps5。按键/十字键/背键走 kpa1 映射。
+version: 1
+kind: CompositeDevice
+name: Konkr Pocket Advance
+
+options:
+  auto_manage: true
+
+matches:
+  - udev:
+      sys_path: /sys/firmware/devicetree/base
+      attributes:
+        - name: compatible
+          value: konkr,pocket-advance
+
+source_devices:
+  - group: gamepad
+    capability_map_id: kpa1
+    evdev:
+      name: Konkr KPA Controller
+      phys_path: gpio-keys-polled/input0
+      vendor_id: "0001"
+      product_id: "0001"
+      handler: event*
+
+target_devices:
+  - deck-uhid

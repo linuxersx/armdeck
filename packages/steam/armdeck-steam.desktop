@@ -1,0 +1,7 @@
+[Desktop Entry]
+Encoding=UTF-8
+Name=Steam 大屏 (gamescope)
+Comment=Steam 大屏，gamescope 直通 DRM
+Exec=/usr/local/bin/armdeck-steam-session
+Type=Application
+DesktopNames=steam

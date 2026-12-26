@@ -1,0 +1,14 @@
+[Unit]
+Description=Seed MinUI tree into /home/armdeck/minui
+Documentation=file:/usr/share/doc/minui/README.md
+After=local-fs.target home.mount
+Before=sddm.service
+ConditionPathExists=/usr/share/minui/version
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/minui-seed
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

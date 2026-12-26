@@ -1,0 +1,13 @@
+[Unit]
+Description=Recover CONNSYS power domain if it gets powered off
+After=NetworkManager.service armdeck-adbd.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStart=/usr/libexec/armdeck-conn-recover
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

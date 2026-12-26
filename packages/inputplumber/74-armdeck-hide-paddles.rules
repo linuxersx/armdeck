@@ -1,0 +1,6 @@
+# 所有带独立背键 gpio-keys-paddles 的机型（Odin 2 / Odin 3 等）：
+# 该节点只有 BTN_Z/BTN_C，但会被 udev 标成 ID_INPUT_JOYSTICK=1，
+# RetroArch 等 udev joypad 会把它当成未配置的控制器占掉端口 0。
+# 这里统一隐藏该 evdev 节点；InputPlumber 以 root 按名称/路径抓取源设备
+# 仍可正常工作，后续需要时可由 target 映射背键（例如 deck-uhid）。
+SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="gpio-keys-paddles", MODE="000", OWNER="root", GROUP="root", TAG-="uaccess", ENV{ID_INPUT}="", ENV{ID_INPUT_JOYSTICK}=""

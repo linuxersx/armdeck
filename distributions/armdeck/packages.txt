@@ -1,0 +1,98 @@
+# [已弃用] 旧的两分区包清单；当前 rootfs 使用 packages-taiji.txt。
+# Minimal Arch Linux ARM + KDE Plasma for Konkr (MT6785)
+# No Adreno/Turnip, no Steam, no gamescope, no InputPlumber.
+
+# base is already present in the ALARM generic rootfs.
+
+sudo
+nano
+htop
+curl
+openssh
+networkmanager
+iw
+wpa_supplicant
+
+# KDE Plasma 6 (Wayland), using Mesa/Panfrost OpenGL rather than PanVK
+plasma-desktop
+plasma-workspace
+kwin
+kscreen
+kscreenlocker
+plasma-nm
+plasma-pa
+powerdevil
+polkit-kde-agent
+xdg-desktop-portal-kde
+plasma-integration
+kde-cli-tools
+breeze
+sddm
+xorg-server
+xorg-xrandr
+mesa
+konsole
+kinfocenter
+
+# Vulkan verification (PanVK / vkcube); KDE itself still uses OpenGL.
+vulkan-panfrost
+vulkan-tools
+
+# Audio / session plumbing
+pipewire
+pipewire-pulse
+pipewire-alsa
+wireplumber
+alsa-utils
+
+# Fonts and a usable terminal/desktop
+noto-fonts
+noto-fonts-cjk
+qt6-translations
+
+# --- RetroArch / libretro ---------------------------------------------------
+# 构建时由 pacman -Sy 自动拉取当前 ALARM 仓库的最新版，不锁版本。
+retroarch
+retroarch-assets-ozone
+retroarch-assets-xmb
+retroarch-assets-glui
+
+# 全部 libretro 核心与资源（当前 ALARM extra 的 libretro-* 列表）
+libretro-beetle-pce
+libretro-beetle-pce-fast
+libretro-beetle-psx
+libretro-beetle-psx-hw
+libretro-beetle-supergrafx
+libretro-blastem
+libretro-bsnes
+libretro-bsnes-hd
+libretro-core-info
+libretro-desmume
+libretro-dolphin
+libretro-duckstation
+libretro-flycast
+libretro-gambatte
+libretro-genesis-plus-gx
+libretro-kronos
+libretro-mame
+libretro-melonds
+libretro-mesen
+libretro-mesen-s
+libretro-mgba
+libretro-mupen64plus-next
+libretro-nestopia
+libretro-overlays
+libretro-parallel-n64
+libretro-pcsx-rearmed
+libretro-picodrive
+libretro-play
+libretro-sameboy
+libretro-scummvm
+libretro-shaders-slang
+libretro-snes9x
+libretro-yabause
+
+# MediaTek BT / BlueZ
+bluez
+bluez-utils
+btrfs-progs

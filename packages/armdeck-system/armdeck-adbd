@@ -1,0 +1,373 @@
+#!/bin/sh
+# rootfs 阶段的 adbd 启动器（systemd 调用）。
+#
+# 目标：接管 USB gadget，把设备名从 "<host>(initramfs)" 换成纯 <host>，
+# 并把 adbd 换成 rootfs 里的这份（adb shell 直接落在真实系统）。
+#
+# 关键点（踩过坑，别改回去）：
+#   1. FunctionFS 必须"先让 adbd 写好描述符（ep1 出现），再绑定 UDC"，
+#      反过来会 -19，整个 gadget 挂不上（连 ACM 都没了）。
+#   2. 重建前要把旧 gadget 目录整个删掉，旧的 functionfs 挂载也要卸掉，
+#      否则会在旧实例上原地改，容易失败。
+#   3. 任何一步失败都回退到 acm-only gadget，保证串口还在，能继续排查。
+#   4. MTP 只能"开机时决定"：adbd 的 FunctionFS 撑不住 UDC 解绑/重绑，
+#      所以切换 MTP 的方式是重启本服务重建 gadget，而不是动态 link。
+#      是否带 MTP 由标志文件决定，见 armdeck-usb-mtp。
+set -u
+
+# systemd stop/重启时不要触发软恢复。
+trap 'exit 0' TERM INT
+
+G=/sys/kernel/config/usb_gadget/armdeck
+CFG="$G/configs/c.1"
+FFS=/dev/usb-ffs/adb
+FFS_MTP=/dev/usb-ffs/mtp
+MTP_BIN=/usr/libexec/taiji/taiji-mtpd
+MTP_SVC=taiji-mtpd.service
+MTP_FLAG=/etc/armdeck-usb-mtp.enabled
+ADBD=/usr/bin/adbd
+LOG=/var/log/armdeck-adbd.log
+
+PID_OFF=0x4ee7
+PID_ON=0x4ee2
+CFGNAME_OFF="adb+acm"
+CFGNAME_ON="adb+mtp+acm"
+
+mkdir -p /run /var/log
+if [ -f "$LOG" ]; then
+    tail -n 200 "$LOG" >"$LOG.new" 2>/dev/null && mv "$LOG.new" "$LOG"
+fi
+exec >>"$LOG" 2>&1
+echo "=== $(date '+%F %T') armdeck-adbd start ==="
+
+[ -x "$ADBD" ] || { echo "missing $ADBD"; exit 1; }
+
+# 设备名/厂商都从 DTB 读，airmini 与 konkr 自动区分
+model=$(tr -d '\0' < /sys/firmware/devicetree/base/model 2>/dev/null)
+[ -n "$model" ] || model=Armdeck
+host=$(printf '%s' "$model" | tr 'A-Z' 'a-z' | tr -cs 'a-z0-9' '-' | \
+    sed 's/^-*//;s/-*$//')
+[ -n "$host" ] || host=armdeck
+case "$model" in
+    *Air*Mini*|*AYANEO*) vendor=AYANEO ;;
+    *Konkr*)             vendor=Konkr ;;
+    *)                   vendor=Armdeck ;;
+esac
+
+udc=$(ls /sys/class/udc 2>/dev/null | head -1)
+echo "udc=$udc model=$model host=$host"
+
+# 每次启动用一个唯一的 FunctionFS 实例名。adbd 的 FFS 实例用过后内核里可能
+# 仍占着旧 superblock（EBUSY），固定名字在多次重启/拔插后会用尽。
+run_id=$(cat /proc/sys/kernel/random/uuid 2>/dev/null | tr -d '-' | cut -c1-8)
+[ -n "$run_id" ] || run_id=$$
+
+# 只有标志文件存在且响应器已安装时才尝试带 MTP
+mtp_wanted=0
+if [ -e "$MTP_FLAG" ] && [ -x "$MTP_BIN" ]; then
+    mtp_wanted=1
+fi
+echo "mtp_wanted=$mtp_wanted"
+
+# ---- 通用：写 gadget 基本信息 ----
+gadget_init() {
+    mkdir -p "$G" || return 1
+    echo 0x18d1 > "$G/idVendor"
+    echo "$PID_OFF" > "$G/idProduct"
+    echo 0x0310 > "$G/bcdDevice"
+    echo 0x0200 > "$G/bcdUSB"
+    mkdir -p "$G/strings/0x409"
+    echo "$host"   > "$G/strings/0x409/serialnumber"
+    echo "$vendor" > "$G/strings/0x409/manufacturer"
+    echo "$model"  > "$G/strings/0x409/product"
+    mkdir -p "$CFG/strings/0x409"
+    printf '%s' "$CFGNAME_OFF" > "$CFG/strings/0x409/configuration"
+    echo 500 > "$CFG/MaxPower"
+}
+
+set_identity() {
+    echo "$1" > "$G/idProduct" 2>/dev/null || true
+    printf '%s' "$2" > "$CFG/strings/0x409/configuration" 2>/dev/null || true
+}
+
+bind_udc() {
+    [ -n "$udc" ] || { echo "no udc"; return 1; }
+    i=0
+    while [ "$i" -lt 10 ]; do
+        echo "$udc" > "$G/UDC" 2>/dev/null
+        [ "$(cat "$G/UDC" 2>/dev/null)" = "$udc" ] && return 0
+        sleep 0.2
+        i=$((i + 1))
+    done
+    return 1
+}
+
+# configfs 不是普通文件系统：rm -rf 会递归删属性文件并全部 EPERM，旧 gadget
+# 实际拆不掉，后续新建的 FFS 实例不会成为 UDC 真正激活的那个，adbd 写 ep0
+# 描述符就会一直 ENOENT（表现为 adb offline）。必须按 configfs 顺序拆。
+gadget_teardown() {
+    echo "" > "$G/UDC" 2>/dev/null || true
+    sleep 0.2
+
+    # 先摘掉 config 里的 symlink，再删 function 目录
+    rm -f "$CFG"/ffs.* "$CFG"/acm.usb0 "$CFG"/ffs.mtp 2>/dev/null || true
+    rmdir "$G"/functions/ffs.* "$G"/functions/acm.usb0 2>/dev/null || true
+    rmdir "$CFG"/strings/0x409 "$CFG" 2>/dev/null || true
+    rmdir "$G"/strings/0x409 "$G" 2>/dev/null || true
+    rmdir "$G"/os_desc "$G"/webusb 2>/dev/null || true
+
+    umount -l "$FFS" 2>/dev/null || true
+    umount -l "$FFS_MTP" 2>/dev/null || true
+}
+
+# acm-only 兜底：保证串口一定能用
+fallback_acm() {
+    echo "!! fallback to acm-only gadget"
+    gadget_teardown
+    gadget_init || return 1
+    mkdir -p "$G/functions/acm.usb0"
+    ln -sf "$G/functions/acm.usb0" "$CFG/acm.usb0"
+    bind_udc && echo "fallback acm bound: $(cat "/sys/class/udc/$udc/state" 2>/dev/null)"
+    # 保持服务存活，等 systemd 重启再试
+    sleep 86400
+}
+
+# 建 MTP 的 FunctionFS 实例并挂载（此时 gadget 还没绑 UDC）。
+# 成功返回 0，实例名写进 /run/armdeck-mtp-ffs。
+setup_mtp_ffs() {
+    rid=$(cat /proc/sys/kernel/random/uuid 2>/dev/null | tr -d '-' | cut -c1-8)
+    [ -n "$rid" ] || rid=$$
+    mkdir -p "$FFS_MTP"
+    for name in "mtp$rid" "mtp${rid}b" "mtp${rid}c"; do
+        mkdir -p "$G/functions/ffs.$name" 2>/dev/null || continue
+        if mount -t functionfs "$name" "$FFS_MTP" 2>/dev/null; then
+            if [ -e "$FFS_MTP/ep0" ]; then
+                echo "$name" > /run/armdeck-mtp-ffs
+                echo "mtp ffs instance=$name"
+                return 0
+            fi
+            umount -l "$FFS_MTP" 2>/dev/null || true
+        fi
+        rmdir "$G/functions/ffs.$name" 2>/dev/null || true
+    done
+    echo "mtp ffs setup failed"
+    return 1
+}
+
+# 启动太极的 MTP 响应器并等它写出 ep1
+start_mtp_responder() {
+    systemctl start "$MTP_SVC" 2>/dev/null || true
+    i=0
+    while [ "$i" -lt 20 ]; do
+        [ -e "$FFS_MTP/ep1" ] && return 0
+        sleep 0.1
+        i=$((i + 1))
+    done
+    # 没有 unit（或启动慢）时直接拉起二进制
+    "$MTP_BIN" --ffs "$FFS_MTP" &
+    i=0
+    while [ "$i" -lt 50 ]; do
+        [ -e "$FFS_MTP/ep1" ] && return 0
+        sleep 0.1
+        i=$((i + 1))
+    done
+    return 1
+}
+
+# 启动 adb 的 FunctionFS 实例并拉起 adbd（写描述符）。
+# 成功返回 0，adbd_pid 全局保存。UDC 绑定由调用者负责。
+start_adb_ffs() {
+    rid=$(cat /proc/sys/kernel/random/uuid 2>/dev/null | tr -d '-' | cut -c1-8)
+    [ -n "$rid" ] || rid=$$
+    ffs_name=""
+    for name in "adbd$rid" "adbd${rid}b" "adbd${rid}c"; do
+        mkdir -p "$G/functions/ffs.$name" 2>/dev/null || continue
+        ln -sf "$G/functions/ffs.$name" "$CFG/ffs.$name"
+        mount -t functionfs "$name" "$FFS" 2>/dev/null || true
+        if [ -e "$FFS/ep0" ]; then
+            ffs_name="$name"
+            break
+        fi
+        rm -f "$CFG/ffs.$name"
+        rmdir "$G/functions/ffs.$name" 2>/dev/null
+    done
+    echo "ffs_name=$ffs_name"
+    [ -n "$ffs_name" ] || return 1
+
+    "$ADBD" --usb --shell /bin/bash \
+        --devname "$host" --devmodel "$model" --devproduct "$model" \
+        --log /var/log/adbd.log &
+    adbd_pid=$!
+
+    i=0
+    while [ "$i" -lt 50 ]; do
+        [ -e "$FFS/ep1" ] && break
+        sleep 0.1
+        i=$((i + 1))
+    done
+    [ -e "$FFS/ep1" ] || echo "warning: ep1 未出现"
+    return 0
+}
+
+# adbd 死亡后的软恢复：只重建 adb function + 重新绑定 UDC。
+# 关键：adbd 退出时内核/驱动可能已经把 gadget 自动解绑，此时
+# `echo "" > UDC` 返回 ENODEV（没有那个设备）——这是正常状态，不能当失败；
+# 以前就是在这里 return 1，导致一直不重建、USB 永久空着。
+soft_reset_adb() {
+    echo "soft reset: ensure UDC unbound (ENODEV is fine)"
+    timeout 5 sh -c "echo '' > '$G/UDC'" 2>/dev/null || true
+    sleep 0.3
+    pkill -x adbd 2>/dev/null || true
+
+    for l in "$CFG"/ffs.*; do
+        [ -e "$l" ] || continue
+        case "${l##*/}" in
+            ffs.mtp*) continue ;;
+        esac
+        rm -f "$l"
+    done
+    for d in "$G"/functions/ffs.*; do
+        [ -d "$d" ] || continue
+        case "${d##*/}" in
+            ffs.mtp*) continue ;;
+        esac
+        rmdir "$d" 2>/dev/null || true
+    done
+    umount -l "$FFS" 2>/dev/null || true
+
+    start_adb_ffs || return 1
+    if ! bind_udc; then
+        echo "soft reset: bind failed"
+        return 1
+    fi
+    echo "soft reset ok: state=$(cat "/sys/class/udc/$udc/state" 2>/dev/null)"
+    systemctl start serial-getty@ttyGS0.service 2>/dev/null || true
+    return 0
+}
+
+# MTP 软重配：不重建整个 gadget，也不重启 adbd；只解绑/重绑 UDC，并按标志
+# 文件增删 ffs.mtp。供 `armdeck-usb-mtp on/off/mode` 发 SIGHUP 调用。
+soft_reconfigure_mtp() {
+    echo "MTP reconfigure: unbind UDC"
+    timeout 5 sh -c "echo '' > '$G/UDC'" 2>/dev/null || true
+    sleep 0.3
+
+    # 旧 responder / 旧 MTP function 先清掉（adb 不动）
+    systemctl stop "$MTP_SVC" 2>/dev/null || true
+    rm -f "$CFG/ffs.mtp"
+    umount -l "$FFS_MTP" 2>/dev/null || true
+    for d in "$G"/functions/ffs.mtp*; do
+        [ -d "$d" ] || continue
+        rmdir "$d" 2>/dev/null || true
+    done
+
+    if [ -e "$MTP_FLAG" ] && [ -x "$MTP_BIN" ]; then
+        mtp_wanted=1
+        mtp_inst=""
+        if setup_mtp_ffs; then
+            mtp_inst=$(cat /run/armdeck-mtp-ffs 2>/dev/null)
+        fi
+        if [ -n "$mtp_inst" ] && start_mtp_responder; then
+            ln -sfn "$G/functions/ffs.$mtp_inst" "$CFG/ffs.mtp" &&
+                set_identity "$PID_ON" "$CFGNAME_ON"
+            echo "MTP on: instance=$mtp_inst"
+        else
+            echo "MTP unavailable; continuing with adb only"
+            rm -f "$CFG/ffs.mtp"
+            umount -l "$FFS_MTP" 2>/dev/null || true
+            set_identity "$PID_OFF" "$CFGNAME_OFF"
+        fi
+    else
+        mtp_wanted=0
+        set_identity "$PID_OFF" "$CFGNAME_OFF"
+        echo "MTP off"
+    fi
+
+    if ! bind_udc; then
+        echo "MTP reconfigure: bind failed"
+        return 1
+    fi
+    echo "MTP reconfigure ok: state=$(cat "/sys/class/udc/$udc/state" 2>/dev/null)"
+    return 0
+}
+
+# 1) initramfs 那份 adbd 让位
+pkill -x adbd 2>/dev/null || true
+sleep 0.3
+
+# 2) 彻底拆掉旧 gadget（configfs 有固定拆除顺序，不能用 rm -rf）
+gadget_teardown
+
+# 3) 建新 gadget（acm + ffs.adb）
+gadget_init || { echo "gadget_init failed"; fallback_acm; }
+mkdir -p "$G/functions/acm.usb0"
+ln -sf "$G/functions/acm.usb0" "$CFG/acm.usb0"
+
+# 3b) 启动 adb 的 FunctionFS 实例并拉起 adbd。
+start_adb_ffs || { echo "functionfs ep0 missing"; fallback_acm; }
+
+# 4b) 可选：把 MTP 一起挂上。任何一步失败都退回 adb+acm，不影响 adb。
+if [ "$mtp_wanted" = 1 ]; then
+    mtp_inst=""
+    if setup_mtp_ffs; then
+        mtp_inst=$(cat /run/armdeck-mtp-ffs 2>/dev/null)
+    fi
+    if [ -n "$mtp_inst" ] && start_mtp_responder; then
+        ln -sfn "$G/functions/ffs.$mtp_inst" "$CFG/ffs.mtp" &&
+            set_identity "$PID_ON" "$CFGNAME_ON"
+        echo "mtp linked instance=$mtp_inst"
+    else
+        echo "mtp unavailable, continuing with adb only"
+        rm -f "$CFG/ffs.mtp"
+        umount -l "$FFS_MTP" 2>/dev/null || true
+        set_identity "$PID_OFF" "$CFGNAME_OFF"
+    fi
+fi
+
+# 5) 绑 UDC
+if ! bind_udc; then
+    echo "bind failed"
+    kill "$adbd_pid" 2>/dev/null
+    fallback_acm
+fi
+echo "bound: state=$(cat "/sys/class/udc/$udc/state" 2>/dev/null)"
+
+# rootfs 启动器会重建 gadget：ttyGS0 在开机时先消失再出现，早期启动的
+# serial-getty 可能已经退出。这里再拉一次，保证串口兜底始终可用。
+systemctl start serial-getty@ttyGS0.service 2>/dev/null || true
+
+# adbd 生命周期：退出后只重建 adb function + 重新绑定 UDC（等价重新插一次
+# USB），不退出服务、不重建整个 gadget。
+# SIGHUP 用于 MTP 开关：只软重配 adb/mtp function，不重启服务。
+HUP=0
+trap 'HUP=1' HUP
+while :; do
+    if [ "$HUP" = 1 ]; then
+        HUP=0
+        echo "HUP: soft reconfigure MTP"
+        while ! soft_reconfigure_mtp; do
+            echo "MTP reconfigure failed; retrying in 3s"
+            sleep 3
+        done
+        continue
+    fi
+
+    wait "$adbd_pid"
+    rc=$?
+
+    if [ "$HUP" = 1 ]; then
+        HUP=0
+        echo "HUP: soft reconfigure MTP"
+        while ! soft_reconfigure_mtp; do
+            echo "MTP reconfigure failed; retrying in 3s"
+            sleep 3
+        done
+        continue
+    fi
+
+    echo "adbd exited rc=$rc; soft reset adb function"
+    while ! soft_reset_adb; do
+        echo "soft reset failed; retrying in 3s"
+        sleep 3
+    done
+done

@@ -1,0 +1,5 @@
+[D-BUS Service]
+Name=org.armdeck.Power1
+Exec=/usr/libexec/armdeck-powerd daemon
+User=root
+SystemdService=armdeck-powerd.service

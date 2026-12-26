@@ -1,0 +1,17 @@
+# 首启把第三分区 ARMDECK_OVERLAY 扩满磁盘尾部（整盘镜像只给它 1G）。
+# 动作由 /usr/lib/armdeck-osp/armdeck-grow-overlay 完成：
+#   sfdisk 扩分区 -> partx 重读分区表 -> resize2fs 在线扩容 ext4。
+# 幂等，重复启动不再改动。详见 config/armdeck-osp/README.md。
+[Unit]
+Description=Grow ARMDECK_OVERLAY persistent partition to the end of disk
+ConditionPathExists=/armdeck_root
+After=local-fs.target
+Before=systemd-user-sessions.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/lib/armdeck-osp/armdeck-grow-overlay
+
+[Install]
+WantedBy=multi-user.target

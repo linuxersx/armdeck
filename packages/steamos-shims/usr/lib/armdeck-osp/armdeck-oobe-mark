@@ -1,0 +1,46 @@
+#!/bin/bash
+# =============================================================================
+# armdeck-oobe-mark —— 同步 /etc/steamos-oobe-image 与 OOBE stage1 完成状态
+#
+# Steam 客户端靠两个信号判断「要不要走 OOBE」：
+#   * 平台信号：/run/host/etc/os-release 的 ID=steamos —— 由 gamescope 会话脚本写，
+#     本脚本不管；
+#   * 工厂信号：/etc/steamos-oobe-image —— steamui.so 的
+#     Plat_IsSteamOS3FactoryImage() 见到该文件即返回真，而判定 OOBE 是否完成的
+#       GetOOBEStage1Complete() = (oobe_completed) && !IsDeckFactoryImage()
+#     于是只要文件在，stage1 就永远算「未完成」，每次开机重走 OOBE。
+#
+# 真机上这个文件由 Steam 在 stage1 收尾时删除。本脚本替它做这件事，而且必须在
+# root 侧执行：/etc 归 root，gamescope 会话里的 armdeck 用户既建不出（新建文件要
+# /etc 的写权限）也删不掉（unlink 要 /etc 的写权限，与文件自身权限无关）。
+#
+#   * registry 有 CompletedOOBEStage1=1（stage1 已走完）→ 删标记，解除 factory
+#     条件，Steam 凭 oobe_completed 跳过 stage1、直接进 stage2（登录）；
+#   * 否则（全新机器 / stage1 未完成）→ 建标记，让 OOBE 正常出现。
+#
+# 由 armdeck-oobe-mark.service 在 display-manager 之前跑一次；Steam 的 stage1
+# 收尾固定会重启系统，所以开机这一次就足以接住状态变化。幂等。
+# =============================================================================
+set -euo pipefail
+
+user="${1:-armdeck}"
+mark="/etc/steamos-oobe-image"
+home="$(getent passwd "$user" | cut -d: -f6)"
+[ -n "$home" ] || home="/home/$user"
+registry="$home/.steam/registry.vdf"
+
+if grep -q '"CompletedOOBEStage1"[[:space:]]*"1"' "$registry" 2>/dev/null; then
+    if [ -e "$mark" ]; then
+        rm -f "$mark"
+        echo "armdeck-oobe-mark: stage1 已完成，已删除 $mark"
+    else
+        echo "armdeck-oobe-mark: stage1 已完成，$mark 本就不存在"
+    fi
+else
+    if [ -e "$mark" ]; then
+        echo "armdeck-oobe-mark: stage1 未完成，$mark 已存在"
+    else
+        : > "$mark"
+        echo "armdeck-oobe-mark: stage1 未完成，已创建 $mark"
+    fi
+fi

@@ -1,0 +1,3 @@
+d /run/armdeck 0775 root armdeck -
+d /run/vpower 0755 armdeck armdeck -
+d /var/lib/armdeck 0755 root root -

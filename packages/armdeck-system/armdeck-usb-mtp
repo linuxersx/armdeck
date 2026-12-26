@@ -1,0 +1,158 @@
+#!/bin/sh
+# USB 文件传输（MTP）开关。
+#
+# 设计（方案 2）：默认关闭时主机只看到 adb+acm，物理上没有 MTP 接口。
+# 打开时写标志文件，然后给 armdeck-adbd 发 SIGHUP：它只解绑/重绑 UDC 并
+# 增删 ffs.mtp，不重启服务、不重建整个 gadget，adb 尽量保持在线。
+#
+# 用法：
+#   armdeck-usb-mtp on        打开 MTP（主机出现 MTP+ADB）
+#   armdeck-usb-mtp off       关闭 MTP（主机只剩 ADB/串口）
+#   armdeck-usb-mtp status    输出当前状态（key=value，供太极解析）
+#
+# 本脚本由 root 运行；配合 polkit 规则允许活动会话用户免密切换。
+set -u
+
+G=/sys/kernel/config/usb_gadget/armdeck
+CFG="$G/configs/c.1"
+MTP_FLAG=/etc/armdeck-usb-mtp.enabled
+MTP_MODE=/etc/armdeck-usb-mtp.mode
+MTP_BIN=/usr/libexec/taiji/taiji-mtpd
+MTP_SVC=taiji-mtpd.service
+MTP_FFS=/dev/usb-ffs/mtp
+SVC=armdeck-adbd.service
+
+udc=$(ls /sys/class/udc 2>/dev/null | head -1)
+
+die() {
+    echo "error: $*" >&2
+    exit 1
+}
+
+need_root() {
+    [ "$(id -u)" = 0 ] || die "must run as root"
+}
+
+mtp_linked() {
+    [ -L "$CFG/ffs.mtp" ]
+}
+
+adbd_launcher_pid() {
+    p=$(systemctl show -p MainPID --value armdeck-adbd.service 2>/dev/null)
+    [ -n "$p" ] && [ "$p" != "0" ] && echo "$p"
+}
+
+# 让 armdeck-adbd 只软重配 adb/mtp function（不重启服务）。
+reconfigure() {
+    pid=$(adbd_launcher_pid)
+    if [ -n "$pid" ]; then
+        kill -HUP "$pid" || return 1
+    else
+        # 启动器不在（异常状态）：退回整服务重启
+        systemctl restart "$SVC" || return 1
+    fi
+}
+
+# 等软重配真正生效：UDC 已重新绑定，且 ffs.mtp 链接符合期望。
+wait_applied() {
+    want=$1
+    i=0
+    while [ "$i" -lt 100 ]; do
+        if [ -n "$(cat "$G/UDC" 2>/dev/null)" ]; then
+            case "$want" in
+                on)  mtp_linked && return 0 ;;
+                off) mtp_linked || return 0 ;;
+                *)   return 0 ;;
+            esac
+        fi
+        sleep 0.2
+        i=$((i + 1))
+    done
+    return 1
+}
+
+do_on() {
+    need_root
+    [ -x "$MTP_BIN" ] || die "taiji-mtpd not installed ($MTP_BIN)"
+
+    install -d "$(dirname "$MTP_FLAG")"
+    : > "$MTP_FLAG"
+
+    reconfigure || die "failed to signal $SVC"
+    if wait_applied on; then
+        echo "on"
+    else
+        rm -f "$MTP_FLAG"
+        reconfigure >/dev/null 2>&1 || true
+        wait_applied off >/dev/null 2>&1 || true
+        die "MTP did not come up; reverted (see /var/log/armdeck-adbd.log)"
+    fi
+}
+
+do_off() {
+    need_root
+    rm -f "$MTP_FLAG"
+
+    reconfigure || die "failed to signal $SVC"
+    wait_applied off || die "gadget did not come back; check /var/log/armdeck-adbd.log"
+
+    systemctl stop "$MTP_SVC" 2>/dev/null || true
+    echo "off"
+}
+
+do_mode() {
+    need_root
+    case "${1:-}" in
+        ro|rw) ;;
+        *) die "mode must be ro or rw" ;;
+    esac
+    printf '%s' "$1" > "$MTP_MODE"
+    # 已开启时软重配一次，让 responder 以新权限重新启动
+    if [ -e "$MTP_FLAG" ]; then
+        reconfigure || die "failed to signal $SVC"
+        wait_applied on || die "gadget did not come back"
+    fi
+    echo "$1"
+}
+
+do_status() {
+    if [ -n "$udc" ] && [ -d "$G" ]; then
+        if mtp_linked; then
+            echo "mtp=on"
+        else
+            echo "mtp=off"
+        fi
+        echo "udc=$udc"
+        echo "udc_state=$(cat "/sys/class/udc/$udc/state" 2>/dev/null)"
+        echo "id_product=$(cat "$G/idProduct" 2>/dev/null)"
+    else
+        echo "mtp=unknown"
+        echo "gadget=missing"
+    fi
+    if [ -e "$MTP_FLAG" ]; then
+        echo "flag=on"
+    else
+        echo "flag=off"
+    fi
+    if [ -r "$MTP_MODE" ]; then
+        echo "mode=$(cat "$MTP_MODE" 2>/dev/null)"
+    else
+        echo "mode=rw"
+    fi
+    if [ -e "$MTP_FFS/ep1" ]; then
+        echo "responder=ready"
+    else
+        echo "responder=absent"
+    fi
+}
+
+case "${1:-}" in
+    on)     do_on ;;
+    off)    do_off ;;
+    mode)   do_mode "${2:-}" ;;
+    status) do_status ;;
+    *)
+        echo "usage: $0 on|off|mode ro|rw|status" >&2
+        exit 2
+        ;;
+esac

@@ -1,0 +1,129 @@
+#!/bin/bash
+# 通用 Steam 大屏会话（gamescope 直通 DRM）。
+#
+# 所有机型共用这一份脚本：面板方向、连接器、伪物理尺寸、刷新率来自
+# gamescope-session-plus/device-quirks（Air Mini、KPA、Odin3 等）。
+# Vulkan ICD 按 SoC 选择：MTK 用 PanVK/panfrost，QCOM 用 freedreno。
+set -eu
+
+unset WAYLAND_DISPLAY DISPLAY
+export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+
+# Decky Loader 只在 Steam 会话启动：picker/太极/MinUI 不加载它，
+# 避免常驻 200-500 MB 的插件 Python 进程和 /tmp 解包内存。
+# armdeck 在 wheel 组，polkit 已放行 org.freedesktop.systemd1.*。
+if command -v systemctl >/dev/null 2>&1; then
+    # 必须逐个 start：非 root 的 session bus 策略允许 StartUnit，但拒绝
+    # 多 unit 的 EnqueueUnitJobMany（Access denied）。
+    systemctl start plugin_loader.service >/dev/null 2>&1 || true
+    systemctl start armdeck-decky-ui.path >/dev/null 2>&1 || true
+fi
+
+# Decky Loader 通过 Steam CEF 远程调试端口（127.0.0.1:8080）注入插件界面；
+# Steam 仅在 Steam 根目录存在该标记文件时启用 CEF debugging。
+STEAM_HOME="${HOME:-/home/$(id -un)}/.local/share/Steam"
+mkdir -p "$STEAM_HOME"
+: > "$STEAM_HOME/.cef-enable-remote-debugging"
+chown "$(id -u):$(id -g)" "$STEAM_HOME/.cef-enable-remote-debugging" 2>/dev/null || true
+
+# taiji-hotkeyd 只属于 Taiji 会话，Steam 会话里 Home 键交给 Steam/gamescope。
+systemctl --user stop taiji-hotkeyd.service >/dev/null 2>&1 || true
+pkill -f taiji-hotkeyd >/dev/null 2>&1 || true
+
+# SteamOSManager1 会话桥：把 QAM 的性能/功耗设置转给 root 功耗后端。
+# 必须在 Steam 启动前真正拿到会话总线名字，否则 Steam 会在启动时判定
+# “SteamOSManager: daemon not present”，之后整个会话都不显示 TDP/性能配置。
+# 这里显式 restart，避免沿用上一次会话残留的实例/名字。
+systemctl --user restart armdeck-powermgr.service >/dev/null 2>&1 || true
+_i=0
+while [ "$_i" -lt 50 ]; do
+    if systemctl --user is-active --quiet armdeck-powermgr.service &&
+       busctl --user status com.steampowered.SteamOSManager1 >/dev/null 2>&1; then
+        break
+    fi
+    sleep 0.2
+    _i=$((_i + 1))
+done
+if ! systemctl --user is-active --quiet armdeck-powermgr.service ||
+   ! busctl --user status com.steampowered.SteamOSManager1 >/dev/null 2>&1; then
+    logger -t armdeck-steam-session "armdeck-powermgr 会话桥未就绪，Steam 功耗界面可能不可用" 2>/dev/null || true
+fi
+unset _i
+
+# Steam 大屏统一使用 InputPlumber 的 deck-uhid（Steam Deck 控制器）：
+# 所有机型都用标准 Steam Deck 身份，Home/Steam 键和 Quick Access 的行为
+# 与 SteamOS 一致；太极与 MinUI 会话仍按机型键位自动切回 switch-pro/xbox360。
+if [ -x /usr/local/bin/armdeck-gamepad-profile ]; then
+    if ! /usr/local/bin/armdeck-gamepad-profile deck-uhid >/dev/null 2>&1; then
+        logger -t armdeck-steam-session "切换 Steam Deck 控制器（deck-uhid）失败" 2>/dev/null || true
+    fi
+fi
+
+# 机型面板参数（SYS_ID、ORIENTATION、OUTPUT_CONNECTOR、
+# FAKE_OUTPUT_MM、CUSTOM_REFRESH_RATES、FORCE_COMPOSITION*）。
+if [ -f /usr/share/gamescope-session-plus/device-quirks ]; then
+    . /usr/share/gamescope-session-plus/device-quirks
+fi
+
+# 机型表没有匹配项时的通用回退，参考 ROCKNIX：
+# 使用面板原生模式、7 英寸 16:9 的伪物理尺寸，方向和连接器交给 gamescope。
+if [ -z "${ORIENTATION:-}${PANEL_TYPE:-}${OUTPUT_CONNECTOR:-}${CUSTOM_REFRESH_RATES:-}${FAKE_OUTPUT_MM:-}${FORCE_COMPOSITION_ROTATION:-}${FORCE_COMPOSITION:-}" ]; then
+    FAKE_OUTPUT_MM="${FAKE_OUTPUT_MM:-508x286}"
+fi
+
+# 按 SoC 选择 Vulkan ICD，绝不在高通上强制使用 PanVK。
+compat="$(tr '\0' '\n' < /sys/firmware/devicetree/base/compatible 2>/dev/null || true)"
+case "$compat" in
+    *qcom,*)
+        icd="$(ls /usr/share/vulkan/icd.d/freedreno_icd*.json 2>/dev/null | head -1)"
+        ;;
+    *)
+        icd="$(ls /usr/share/vulkan/icd.d/panfrost_icd*.json 2>/dev/null | head -1)"
+        ;;
+esac
+[ -n "${icd:-}" ] && export VK_DRIVER_FILES="$icd" VK_ICD_FILENAMES="$icd"
+
+# 高通/Adreno 继续走 ROCKNIX 的 session-plus 路径（Odin3 的旋转、刷新率、
+# 机型参数已经在那里验证过）。MTK 走下面的极简直通路径。
+case "$compat" in
+    *qcom,*) exec /usr/bin/gamescope-session-plus steam ;;
+esac
+
+# 竖屏旋转面板（KPA 等）同样复用 session-plus 的旋转/合成逻辑；
+# 极简 direct-DRM 路径只用于 normal 面板（Air Mini）。
+case "${ORIENTATION:-}" in
+    left|right) exec /usr/bin/gamescope-session-plus steam ;;
+esac
+
+# 面板原生模式。gamescope 会在此基础上应用 --force-orientation。
+mode="$(cat /sys/class/drm/card0-DSI-1/modes 2>/dev/null | head -1 || true)"
+W=""
+H=""
+case "${mode:-}" in
+    [0-9]*x[0-9]*) W="${mode%x*}"; H="${mode#*x}" ;;
+esac
+
+# 竖屏面板（如 KPA）：DRM 原生模式是 640x960，但逻辑输出是 960x640。
+# 和 ROCKNIX 读取 sway 逻辑模式的行为一致，left/right 时交换宽高。
+case "${ORIENTATION:-}" in
+    left|right)
+        if [ -n "${W:-}" ] && [ -n "${H:-}" ]; then
+            _tmp="$W"; W="$H"; H="$_tmp"
+        fi
+        ;;
+esac
+
+ARGS="--backend drm"
+[ -n "${W:-}" ] && [ -n "${H:-}" ] && ARGS="$ARGS -W $W -H $H"
+[ -n "${ORIENTATION:-}" ] && ARGS="$ARGS --force-orientation $ORIENTATION"
+[ -n "${OUTPUT_CONNECTOR:-}" ] && ARGS="$ARGS --prefer-output $OUTPUT_CONNECTOR"
+[ -n "${FAKE_OUTPUT_MM:-}" ] && export GAMESCOPE_FAKE_OUTPUT_MM="$FAKE_OUTPUT_MM"
+if [ -n "${CUSTOM_REFRESH_RATES:-}" ] && gamescope --help 2>&1 | grep -q -- '--custom-refresh-rates'; then
+    ARGS="$ARGS --custom-refresh-rates $CUSTOM_REFRESH_RATES"
+fi
+[ "${FORCE_COMPOSITION_ROTATION:-}" = "1" ] && ARGS="$ARGS --force-composition-rotation"
+[ "${FORCE_COMPOSITION:-}" = "1" ] && ARGS="$ARGS --force-composition"
+
+exec gamescope $ARGS -e -- \
+    /usr/bin/steam -steamdeck -steampal -steamos3 -gamepadui -noshaders \
+    -noverifyfiles -nobootstrapupdate -skipinitialbootstrap -norepairfiles

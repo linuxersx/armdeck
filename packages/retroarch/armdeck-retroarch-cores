@@ -1,0 +1,33 @@
+#!/bin/sh
+# Seed packaged libretro cores/info into the user's writable RetroArch dirs.
+#
+# 系统预装核心在 /usr/lib/libretro（只读 squashfs），RetroArch 在线下载核心
+# 需要可写目录。首次启动把核心复制到 ~/.config/retroarch/{cores,info}，
+# 之后的下载/更新都写在 p3 的 home 里。
+#
+# cp -n：不覆盖用户已经在线更新过的同名核心。
+# 版本文件变化（镜像新增核心）时会再跑一次，把缺失的核心补进来。
+
+set -eu
+
+CORES_SRC="${CORES_SRC:-/usr/lib/libretro}"
+INFO_SRC="${INFO_SRC:-/usr/share/libretro/info}"
+VER_FILE="${VER_FILE:-/usr/share/armdeck/retroarch-cores.version}"
+
+HOME_DIR="${HOME:-/home/armdeck}"
+CORES="$HOME_DIR/.config/retroarch/cores"
+INFO="$HOME_DIR/.config/retroarch/info"
+MARK="$HOME_DIR/.config/retroarch/.cores-version"
+
+[ -d "$CORES_SRC" ] || exit 0
+
+mkdir -p "$CORES" "$INFO"
+
+want="$(cat "$VER_FILE" 2>/dev/null || echo unknown)"
+have="$(cat "$MARK" 2>/dev/null || echo none)"
+[ "$want" = "$have" ] && exit 0
+
+cp -an "$CORES_SRC"/*.so "$CORES"/ 2>/dev/null || true
+cp -an "$INFO_SRC"/*.info "$INFO"/ 2>/dev/null || true
+
+printf '%s\n' "$want" > "$MARK"

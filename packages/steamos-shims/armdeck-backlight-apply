@@ -1,0 +1,14 @@
+#!/bin/sh
+# root 侧：只允许写已验证的 backlight brightness。
+set -eu
+name="${1:-}"
+val="${2:-}"
+case "$name" in
+    ""|*[!A-Za-z0-9._:-]*) exit 1 ;;
+esac
+case "$val" in
+    ""|*[!0-9]*) exit 1 ;;
+esac
+path="/sys/class/backlight/$name/brightness"
+[ -e "$path" ] || exit 1
+printf '%s\n' "$val" > "$path"

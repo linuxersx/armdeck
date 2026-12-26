@@ -1,0 +1,128 @@
+0017：可选的非阻塞翻页管线（GAMESCOPE_PIPELINE_FLIPS）。
+
+问题：CDRMBackend::Commit() 在 drmModeAtomicCommit() 之后调用
+uPendingFlipCount.wait() 并断言归零，等于「合成一帧 → 提交 → 等它真正上屏 →
+才合成下一帧」。KPA（MT6785 / 640x960 竖屏，强制合成旋转）上实测：同一套
+Steam Deck UI 在 sway 下 30fps，在 gamescope 下只有 20fps，vblank 序列恒定
++3，差值正好是一个 vblank；与 GPU 频率、驱动版本、合成路径、分辨率都无关。
+
+修改（默认保持上游行为，仅 GAMESCOPE_PIPELINE_FLIPS=1 时启用）：
+- 提交后不再阻塞等待，允许上一帧还在扫描输出时就开始合成下一帧；
+- 在途帧数限制为 2，超过时等最老的一帧完成，避免无限超前；
+- 每帧用到的 fb 引用从「全局单实例 m_QueuedFbIds」改为按 present context
+  （m_PresentCtxs[3]）各存一份，翻页完成时才释放上一代引用，保证多帧在途
+  时不会提前回收仍在扫描输出的 fb。
+- 未设置 GAMESCOPE_PIPELINE_FLIPS 时仍走原来的同步等待 + 断言，其它平台
+  （高通/AMD）行为不变。
+
+实测（KPA，Steam 大屏）：20fps → 26.5~27fps，无 GPU fault、无 flip error。
+
+--- a/src/Backends/DRMBackend.cpp	2026-11-27 20:14:24
++++ b/src/Backends/DRMBackend.cpp	2026-11-27 20:14:24
+@@ -558,9 +558,24 @@
+ bool g_bRotated = false;
+ extern bool g_bDebugLayers;
+ 
++// KPA 等低端 Mali 设备上，提交后同步等待翻页完成会让呈现管线只有 1 帧深，
++// 每帧多等一个 vblank（Steam 大屏 20fps）。GAMESCOPE_PIPELINE_FLIPS=1 时改为
++// 非阻塞提交、最多 2 帧在途；未设置时保持上游的同步等待行为，不影响其它平台。
++static bool PipelineFlips()
++{
++	static const bool s_bPipeline = []() {
++		const char *pPipeline = getenv( "GAMESCOPE_PIPELINE_FLIPS" );
++		return pPipeline && atoi( pPipeline ) != 0;
++	}();
++	return s_bPipeline;
++}
++
+ struct DRMPresentCtx
+ {
+ 	uint64_t ulPendingFlipCount = 0;
++	// 本帧提交时用到的 fb 引用。翻页完成前必须持有，否则 fb 可能在仍
++	// 处于扫描输出时被回收。按 present context 存放，多帧在途时互不覆盖。
++	std::vector<gamescope::Rc<gamescope::IBackendFb>> oQueuedFbIds;
+ };
+ 
+ extern gamescope::ConVar<bool> cv_composite_force;
+@@ -797,10 +812,10 @@
+ 	ulLastVBlankTime = vblanktime;
+ 
+ 	{
+-		std::scoped_lock lock{ g_DRM.m_QueuedFbIdsMutex, g_DRM.m_mutVisibleFbIds };
+-		// Swap and clear from queue -> visible to avoid allocations.
+-		g_DRM.m_VisibleFbIds.swap( g_DRM.m_QueuedFbIds );
+-		g_DRM.m_QueuedFbIds.clear();
++		std::scoped_lock lock{ g_DRM.m_mutVisibleFbIds };
++		// 本帧已上屏：记为 visible，同时释放上一代（上一帧）的引用。
++		// 多帧在途时按完成顺序逐代释放，不会提前回收仍在扫描的 fb。
++		g_DRM.m_VisibleFbIds = std::move( pCtx->oQueuedFbIds );
+ 	}
+ 
+ 	g_DRM.uPendingFlipCount--;
+@@ -4558,22 +4573,29 @@
+ 			bool isPageFlip = drm->flags & DRM_MODE_PAGE_FLIP_EVENT;
+ 			uint32_t uNewPendingFlipCount = 0;
+ 
++			uint32_t uCurrentPresentCtx = m_uNextPresentCtx;
++			m_uNextPresentCtx = ( m_uNextPresentCtx + 1 ) % 3;
++
+ 			if ( isPageFlip )
+ 			{
++				if ( PipelineFlips() )
++				{
++					// 最多允许 2 帧在途：再多就等最老的一帧显示完成，避免无限超前。
++					uint32_t uPending = drm->uPendingFlipCount.load();
++					while ( uPending >= 2 )
++					{
++						drm->uPendingFlipCount.wait( uPending );
++						uPending = drm->uPendingFlipCount.load();
++					}
++				}
+ 				uNewPendingFlipCount = ++drm->uPendingFlipCount;
+ 
+-				// Do it before the commit, as otherwise the pageflip handler could
+-				// potentially beat us to the refcount checks.
+-
+-				// Swap over request FDs -> Queue
+-				std::unique_lock lock( drm->m_QueuedFbIdsMutex );
+-				drm->m_QueuedFbIds.swap( drm->m_FbIdsInRequest );
++				// 必须在 commit 之前把本帧的 fb 引用交给对应 present context，
++				// 翻页完成前一直持有，避免仍在扫描输出的 fb 被回收。
++				m_PresentCtxs[uCurrentPresentCtx].oQueuedFbIds = std::move( drm->m_FbIdsInRequest );
+ 			}
+ 
+ 			g_DRM.pConnector->PresentationFeedback().m_uQueuedPresents++;
+-
+-			uint32_t uCurrentPresentCtx = m_uNextPresentCtx;
+-			m_uNextPresentCtx = ( m_uNextPresentCtx + 1 ) % 3;
+ 			m_PresentCtxs[uCurrentPresentCtx].ulPendingFlipCount = g_DRM.pConnector->PresentationFeedback().m_uQueuedPresents;
+ 
+ 			drm_log.debugf("flip commit %" PRIu64, (uint64_t)g_DRM.pConnector->PresentationFeedback().m_uQueuedPresents);
+@@ -4594,13 +4616,8 @@
+ 
+ 				drm_rollback( drm );
+ 
+-				// Swap back over to what was previously queued (probably nothing)
+-				// if this commit failed.
+-				{
+-					std::unique_lock lock( drm->m_QueuedFbIdsMutex );
+-					drm->m_QueuedFbIds.swap( drm->m_FbIdsInRequest );
+-				}
+-				// Clear our refs.
++				// 提交失败：释放本帧持有的 fb 引用。
++				m_PresentCtxs[uCurrentPresentCtx].oQueuedFbIds.clear();
+ 				drm->m_FbIdsInRequest.clear();
+ 
+ 				g_DRM.pConnector->PresentationFeedback().m_uQueuedPresents--;
+@@ -4652,9 +4669,9 @@
+ 			// not when it is successfully queued.
+ 			GetVBlankTimer().UpdateLastDrawTime( get_time_in_nanos() - g_SteamCompMgrVBlankTime.ulWakeupTime );
+ 
+-			if ( isPageFlip )
++			if ( isPageFlip && !PipelineFlips() )
+ 			{
+-				// Wait for bPendingFlip to change from true -> false.
++				// 上游行为：等本帧真正上屏后再返回。
+ 				drm->uPendingFlipCount.wait( uNewPendingFlipCount );
+ 				assert( drm->uPendingFlipCount == 0 );
+ 			}

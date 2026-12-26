@@ -1,0 +1,5 @@
+#!/bin/sh
+# 清理 switchp 运行时写的物理手柄隐藏规则（service stop/restart 时调用）。
+rm -f /run/udev/rules.d/99-armdeck-switchp-hide.rules
+udevadm control --reload-rules 2>/dev/null || true
+udevadm trigger --subsystem-match=input --action=change 2>/dev/null || true

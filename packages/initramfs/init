@@ -1,0 +1,2874 @@
+#!/bin/busybox sh
+# Copyright (c) 2026 ArmDeck
+set -eu
+
+BB=/bin/busybox
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+
+msg() {
+    # 串口 + 日志文件都写：adb shell 进来后可以直接 cat /run/armdeck-init.log
+    mkdir -p /run 2>/dev/null || true
+    echo "[armdeck-init] $*" >> /run/armdeck-init.log 2>/dev/null || true
+    # 不直接写 ttyGS0：主机没打开 ACM 时 open() 会阻塞，表现为卡在启动某一步
+    echo "[armdeck-init] $*" > /dev/kmsg 2>/dev/null || true
+}
+# 阶段计时：写进 kmsg，dmesg 里能看到带内核时间戳的 [armdeck-init] 行，
+# 用来定位启动慢在哪一段（ttyGS0 上的 msg 不进 dmesg）。
+tick() {
+    _t=$(cut -d' ' -f1 /proc/uptime 2>/dev/null || echo 0)
+    echo "[armdeck-init] t=$_t $*" > /dev/kmsg 2>/dev/null || true
+}
+# 开机画面：直接画到 /dev/fb0（splashdraw），状态行显示在 ARMDECK 下面。
+# 旋转由内核 cmdline 的 fbcon=rotate 决定（设备专属参数写在各自 DTB 的
+# /chosen/bootargs 里）：rotate=1/3 才旋转，rotate=0 保持原样。
+SPLASH_ROTATE=0
+# nosplash: keep fbcon bound and never draw the splash, so the boot log is
+# visible on the panel.
+NOSPLASH=0
+# MTK: 内置 mediatek-drm，simpledrm 已关闭；/dev/fb0 约 2.9s 出现。
+# splash_begin 会等 fb0 就绪后立刻画，之后每步原地刷新。
+SPLASH_DEFER=0
+# 只有为 1 时才允许 redraw/paint 解绑 fbcon、画 splash。
+SPLASH_READY=0
+# 先解绑 fbcon，否则内核控制台会覆盖画面。不写 /dev/tty0 —— 早期写 tty 会阻塞。
+# 状态只保留"当前这一步"一行，原地刷新，不再滚多行（多行看起来脏）。
+ST5=""
+# 后台按键监听的 PID（切到 systemd 前要收掉）
+SPLASHKEY_PID=""
+# Recovery 激活时禁止 splash 覆盖 Recovery 画面。
+# While Recovery is active, keep the splash from overwriting the Recovery UI.
+RECOVERY_ACTIVE=0
+# 只画图，不动控制台
+paint() {
+    [ "${RECOVERY_ACTIVE:-0}" = 1 ] && return 0
+    [ "$NOSPLASH" = 1 ] && return 0
+    [ "$SPLASH_READY" = 1 ] || return 0
+    [ -e /dev/fb0 ] || return 0
+    set --
+    [ -n "$ST5" ] && set -- --line "$ST5"
+    if ! /bin/splashdraw --rotate "${SPLASH_ROTATE:-1}" "$@" >/dev/null 2>&1; then
+        tick "splashdraw failed (rotate=$SPLASH_ROTATE)"
+    fi
+    # MTK: 只画，不碰 vtcon。bind dummy 会把 DRM fbdev blank 掉，
+    # 画了也看不见；解绑 fbcon 已经在 redraw() 里做过。
+    if [ "$SPLASH_DEFER" != 1 ]; then
+        echo 0 > /sys/class/vtconsole/vtcon1/bind 2>/dev/null || true
+        echo 1 > /sys/class/vtconsole/vtcon0/bind 2>/dev/null || true
+    fi
+}
+redraw() {
+    # Recovery 自己接管 framebuffer，不能再切换 fbcon。
+    # Recovery owns the framebuffer; do not rebind fbcon while it is active.
+    [ "${RECOVERY_ACTIVE:-0}" = 1 ] && return 0
+    if [ "$NOSPLASH" = 1 ]; then
+        # Keep/force fbcon on the framebuffer so kernel + init logs are
+        # visible instead of the LK logo left in the framebuffer.
+        echo 1 > /sys/class/vtconsole/vtcon1/bind 2>/dev/null || true
+        echo 0 > /sys/class/vtconsole/vtcon0/bind 2>/dev/null || true
+        return 0
+    fi
+    [ "$SPLASH_READY" = 1 ] || return 0
+    [ -e /dev/fb0 ] || return 0
+    if [ "$SPLASH_DEFER" = 1 ]; then
+        # MTK: 解绑 fbcon 和 dummy，但绝不 bind dummy（会 blank DRM fbdev）
+        echo 0 > /sys/class/vtconsole/vtcon1/bind 2>/dev/null || true
+        echo 0 > /sys/class/vtconsole/vtcon0/bind 2>/dev/null || true
+    else
+        # qcom/msm: fbcon 必须同时解绑，dummy 接管，否则日志会覆盖 splash
+        echo 0 > /sys/class/vtconsole/vtcon1/bind 2>/dev/null || true
+        echo 1 > /sys/class/vtconsole/vtcon0/bind 2>/dev/null || true
+    fi
+    paint
+}
+stage() {
+    ST5="$1"
+    # 状态行落盘：splashkey 从内核日志切回开机画面时用它重画。
+    printf '%s\n' "$ST5" > /tmp/armdeck-stage 2>/dev/null || true
+    redraw
+}
+splash_detect_rotate() {
+    local r w h
+    # cmdline 里的 fbcon=rotate 是最早可用、也是最权威的来源；
+    # fbcon sysfs 在 initramfs 早期可能还没注册。
+    r=$(tr ' ' '\n' < /proc/cmdline 2>/dev/null |
+        sed -n 's/^fbcon=rotate:\([0-3]\)$/\1/p' | tail -1)
+    if [ -z "$r" ]; then
+        r=$(cat /sys/class/graphics/fbcon/rotate 2>/dev/null)
+    fi
+    case "$r" in
+        1|2|3) SPLASH_ROTATE=$r ;;
+        *)
+            # 没有 fbcon 属性时按帧缓冲方向兜底：竖屏才转
+            r=$(cat /sys/class/graphics/fb0/virtual_size 2>/dev/null)
+            local w=${r%,*} h=${r#*,}
+            if [ -n "$w" ] && [ -n "$h" ] && [ "$h" -gt "$w" ]; then
+                SPLASH_ROTATE=1
+            else
+                SPLASH_ROTATE=0
+            fi
+            ;;
+    esac
+    tick "splash rotate=$SPLASH_ROTATE (fbcon=${r:-none})"
+}
+
+splash_begin() {
+    if [ "$SPLASH_DEFER" != 1 ]; then
+        echo 0 > /sys/class/vtconsole/vtcon1/bind 2>/dev/null || true
+    fi
+    printf '%s\n' "${SPLASH_ROTATE:-1}" > /tmp/armdeck-rotate 2>/dev/null || true
+    # /run 会 bind 进真实 rootfs；把 initramfs 决定的旋转交接给 systemd
+    # 里的 armdeck-data-init / armdeck-steam-unpack，避免它们重新判断后
+    # 在 KPA（fbcon rotate=0 但面板竖屏）上把 splash 画成竖屏。
+    mkdir -p /run 2>/dev/null || true
+    printf '%s\n' "${SPLASH_ROTATE:-1}" > /run/armdeck-splash-rotate 2>/dev/null || true
+    if [ "$SPLASH_DEFER" = 1 ]; then
+        # MTK 内置 DRM：没有 simpledrm，/dev/fb0 约 2.9s 才出现（DTB 里
+        # fbdev_delay_ms=500），最多等 6s 兜底。
+        _i=0
+        while [ "$_i" -lt 60 ] && [ ! -e /dev/fb0 ]; do
+            sleep 0.1
+            _i=$((_i + 1))
+        done
+        # 只解绑 fbcon 和 dummy，绝不 bind dummy（会 blank DRM fbdev）。
+        echo 0 > /sys/class/vtconsole/vtcon1/bind 2>/dev/null || true
+        echo 0 > /sys/class/vtconsole/vtcon0/bind 2>/dev/null || true
+        # 控制台静音，防止内核日志盖住 splash；dmesg/串口照常保留。
+        echo 1 > /proc/sys/kernel/printk 2>/dev/null || true
+        echo "splash-mtk-early-v2" > /run/init-version 2>/dev/null || true
+    fi
+    SPLASH_READY=1
+    redraw
+    # 后台监听 Start 键，在开机画面和内核日志之间切换。
+    # 键值由 splashkey 自己从 DTB 的 gpio-keys 里读，不写死机型。
+    if [ -x /bin/splashkey ]; then
+        /bin/splashkey >/dev/null 2>&1 &
+        SPLASHKEY_PID=$!
+    fi
+}
+
+# MTK 专用：DRM/panel 就绪后，才解绑 fbcon 并画出 stage 历史。
+mtk_splash_activate() {
+    SPLASH_READY=1
+    # 静音控制台，避免 fbcon 把 splash 覆盖，同时保留 dmesg/串口日志。
+    echo 1 > /proc/sys/kernel/printk 2>/dev/null || true
+    redraw
+    if [ -x /bin/splashkey ] && [ -z "$SPLASHKEY_PID" ]; then
+        /bin/splashkey >/dev/null 2>&1 &
+        SPLASHKEY_PID=$!
+    fi
+    tick "mtk splash activated"
+}
+fatal() {
+    msg "FATAL: $*"
+    stage "[ !! ] $*"
+    if [ -e /dev/ttyGS0 ]; then
+        msg "drop to rescue shell"
+        exec $BB sh -i </dev/ttyGS0 >/dev/ttyGS0 2>&1
+    fi
+    # 没有 USB 串口时不要静默卡死：错误留在屏幕上，等用户按 Start 看日志。
+    while true; do sleep 5; done
+}
+
+$BB --install -s /bin 2>/dev/null || true
+
+mkdir -p /proc /sys /dev /dev/pts /run /tmp /media /ro /sysroot /overlay
+mount -t devtmpfs devtmpfs /dev 2>/dev/null || mount -t tmpfs tmpfs /dev
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t tmpfs tmpfs /run
+mount -t tmpfs tmpfs /tmp
+mkdir -p /dev/pts
+mount -t devpts -o mode=0620,ptmxmode=0666 devpts /dev/pts 2>/dev/null || \
+    mount -t devpts devpts /dev/pts 2>/dev/null || true
+[ -e /dev/ptmx ] || ln -sf /dev/pts/ptmx /dev/ptmx 2>/dev/null || true
+mount -t configfs configfs /sys/kernel/config 2>/dev/null || true
+
+# /proc is mounted now; read the kernel command line.  Doing this before the
+# mount above made grep fail with "/proc/cmdline: No such file or directory".
+if grep -q "nosplash" /proc/cmdline; then
+    NOSPLASH=1
+fi
+
+# Root source selector.  The internal ESP writes armdeck.root=internal so the
+# initramfs must not fall back to an SD card that happens to be inserted.
+ROOT_WANT=""
+case " $(cat /proc/cmdline 2>/dev/null) " in
+    *" armdeck.root=internal "*) ROOT_WANT=INTERNAL ;;
+    *" armdeck.root=sd "*)       ROOT_WANT=SD ;;
+esac
+
+# Board identity from DTB: model for display, compatible for logic.
+DT=/sys/firmware/devicetree/base
+BOARD_MODEL="$(tr -d '\0' < "$DT/model" 2>/dev/null || true)"
+BOARD_COMPAT="$(tr '\0' '\n' < "$DT/compatible" 2>/dev/null | head -1 || true)"
+[ -n "$BOARD_MODEL" ] || BOARD_MODEL=Armdeck
+[ -n "$BOARD_COMPAT" ] || BOARD_COMPAT=unknown
+BOARD_PLATFORM=mtk
+if tr '\0' '\n' < "$DT/compatible" 2>/dev/null | grep -q '^qcom,'; then
+    BOARD_PLATFORM=qcom
+fi
+# 仅 MTK 延迟 splash；高通保持原来的 splash_begin/qcom_bringup 行为。
+if [ "$BOARD_PLATFORM" = mtk ]; then
+    SPLASH_DEFER=1
+fi
+case "$BOARD_COMPAT" in
+    ayaneo,*) BOARD_VENDOR=AYANEO ;;
+    konkr,*)  BOARD_VENDOR=Konkr ;;
+    *)        BOARD_VENDOR=Armdeck ;;
+esac
+BOARD_HOSTNAME="$(printf '%s' "$BOARD_MODEL" | tr 'A-Z' 'a-z' | \
+    tr -cs 'a-z0-9' '-' | sed 's/^-*//;s/-*$//')"
+[ -n "$BOARD_HOSTNAME" ] || BOARD_HOSTNAME=armdeck
+# 早期就设置主机名：adb shell / hostname 显示正常（initramfs 默认是 "(none)"）
+echo "$BOARD_HOSTNAME" > /proc/sys/kernel/hostname 2>/dev/null || true
+
+
+# USB 调试通道：adb（FunctionFS gadget）+ ACM 串口兜底。
+#
+# 之前是 ACM + ECM（靠 usb0 的 172.16.42.1 走 SSH），现在改用 adb：
+#   - gadget 里保留 acm.usb0（串口兜底，adbd 挂了还能看日志）
+#   - ffs.adb 由 adbd 打开，主机端用 `adb shell / adb push`
+#   - ECM/usb0 全部去掉
+# 设备名/id 都从 DTB 读（airmini 与 konkr 自动区分），不写死。
+#
+# 注意：没有 USB 主机（没插线）时，gadget 绑定可能几十秒才返回，绝不能阻塞
+# rootfs 挂载。整段放后台，所有等待都用 0.1s 轮询 + 明确上限。
+ADBD=/bin/adbd
+G=/sys/kernel/config/usb_gadget/armdeck
+ADB_FFS=/dev/usb-ffs/adb
+
+adb_start() {
+    [ -x "$ADBD" ] || { tick "adb: 缺少 $ADBD"; return 0; }
+
+    mkdir -p "$G" || return 0
+    echo 0x18d1 > "$G/idVendor" 2>/dev/null || true      # Google
+    echo 0x4ee7 > "$G/idProduct" 2>/dev/null || true     # ADB 接口
+    echo 0x0310 > "$G/bcdDevice" 2>/dev/null || true
+    echo 0x0200 > "$G/bcdUSB" 2>/dev/null || true
+    mkdir -p "$G/strings/0x409"
+    # initramfs 阶段的设备 ID 加 "(initramfs)" 后缀，方便在 `adb devices` 里
+    # 一眼看出当前还在 initramfs；switch_root 后由 systemd 那份用纯机型名重建。
+    echo "$BOARD_HOSTNAME(initramfs)" > "$G/strings/0x409/serialnumber" 2>/dev/null || true
+    echo "$BOARD_VENDOR"   > "$G/strings/0x409/manufacturer" 2>/dev/null || true
+    echo "$BOARD_MODEL"    > "$G/strings/0x409/product" 2>/dev/null || true
+
+    mkdir -p "$G/configs/c.1/strings/0x409"
+    echo "adb+acm" > "$G/configs/c.1/strings/0x409/configuration" 2>/dev/null || true
+    echo 500 > "$G/configs/c.1/MaxPower" 2>/dev/null || true
+
+    mkdir -p "$G/functions/acm.usb0" "$G/functions/ffs.adb"
+    ln -sf "$G/functions/acm.usb0" "$G/configs/c.1/acm.usb0" 2>/dev/null || true
+    ln -sf "$G/functions/ffs.adb"  "$G/configs/c.1/ffs.adb" 2>/dev/null || true
+
+    # FunctionFS 挂载点（adbd 通过 ep0 写描述符）
+    mkdir -p "$ADB_FFS"
+    mount -t functionfs adb "$ADB_FFS" 2>/dev/null || true
+    if [ ! -e "$ADB_FFS/ep0" ]; then
+        tick "adb: functionfs ep0 未出现"
+        return 0
+    fi
+
+    # 额外持有一个 ep0 引用：adbd 关闭 ep0 时不会触发 ffs_data_reset 把已绑定的
+    # gadget 拆掉（否则表现为绑定后 0.3s 立刻 unbind 的拉锯）。fd 9 全程保留。
+    exec 9< "$ADB_FFS/ep0" 2>/dev/null || true
+
+    # adbd 以 root 身份运行，不开 --auth（免密钥），shell 是 busybox sh。
+    # 顺序很重要：必须先让 adbd 打开 ep0 并写入 FunctionFS 描述符，再把 UDC
+    # 绑上去；反过来会得到 -19 (ENODEV)，表现为 "failed to start adbd"。
+    "$ADBD" --usb --log /run/adbd.log --shell /bin/sh \
+        --banner device \
+        --devname "$BOARD_HOSTNAME(initramfs)" \
+        --devmodel "$BOARD_MODEL" \
+        --devproduct "$BOARD_MODEL" \
+        >/run/adbd.out 2>&1 &
+
+    # 等 adbd 把 ep1/ep2 打开（描述符写入完成的标志），最多 5 秒
+    i=0
+    while [ $i -lt 50 ]; do
+        [ -e "$ADB_FFS/ep1" ] && break
+        sleep 0.1
+        i=$((i+1))
+    done
+
+    # 轮询 UDC（MTU3 偶尔首次不可用），最多 10 秒
+    UDC=""
+    i=0
+    while [ $i -lt 100 ]; do
+        UDC=$(ls /sys/class/udc 2>/dev/null | head -1)
+        [ -n "$UDC" ] && break
+        sleep 0.1
+        i=$((i+1))
+    done
+    if [ -z "$UDC" ]; then
+        tick "adb: 没有 UDC，跳过"
+        return 0
+    fi
+
+    # 绑定 UDC，失败重试；成功与否都不阻塞后续启动
+    i=0
+    while [ $i -lt 10 ]; do
+        echo "$UDC" > "$G/UDC" 2>/dev/null || true
+        [ "$(cat "$G/UDC" 2>/dev/null)" = "$UDC" ] && break
+        sleep 0.2
+        i=$((i+1))
+    done
+
+    sleep 0.3
+    tick "adb: eps=$(ls "$ADB_FFS" 2>/dev/null | tr "\n" " ") udc=$UDC state=$(cat /sys/class/udc/$UDC/state 2>/dev/null)"
+}
+# 串口-only 调试 gadget：不建 FunctionFS、不启 adbd。Odin3 的 DWC3 上
+# adbd 的 ffs 可能把 ACM 端点一起拖死；只需要控制台时把 adb 完全拿掉。
+acm_start() {
+    mkdir -p "$G" || return 0
+    echo 0x18d1 > "$G/idVendor" 2>/dev/null || true
+    echo 0x4ee7 > "$G/idProduct" 2>/dev/null || true
+    echo 0x0310 > "$G/bcdDevice" 2>/dev/null || true
+    echo 0x0200 > "$G/bcdUSB" 2>/dev/null || true
+    mkdir -p "$G/strings/0x409"
+    echo "$BOARD_HOSTNAME(initramfs)" > "$G/strings/0x409/serialnumber" 2>/dev/null || true
+    echo "$BOARD_VENDOR" > "$G/strings/0x409/manufacturer" 2>/dev/null || true
+    echo "$BOARD_MODEL"  > "$G/strings/0x409/product" 2>/dev/null || true
+    mkdir -p "$G/configs/c.1/strings/0x409"
+    echo "acm" > "$G/configs/c.1/strings/0x409/configuration" 2>/dev/null || true
+    echo 500 > "$G/configs/c.1/MaxPower" 2>/dev/null || true
+    mkdir -p "$G/functions/acm.usb0"
+    ln -sf "$G/functions/acm.usb0" "$G/configs/c.1/acm.usb0" 2>/dev/null || true
+
+    UDC=""
+    i=0
+    while [ $i -lt 100 ]; do
+        UDC=$(ls /sys/class/udc 2>/dev/null | head -1)
+        [ -n "$UDC" ] && break
+        sleep 0.1
+        i=$((i+1))
+    done
+    [ -n "$UDC" ] || { tick "acm: 没有 UDC"; return 0; }
+    i=0
+    while [ $i -lt 10 ]; do
+        echo "$UDC" > "$G/UDC" 2>/dev/null || true
+        [ "$(cat "$G/UDC" 2>/dev/null)" = "$UDC" ] && break
+        sleep 0.2
+        i=$((i+1))
+    done
+    sleep 0.3
+    tick "acm: udc=$UDC state=$(cat /sys/class/udc/$UDC/state 2>/dev/null)"
+}
+
+if grep -q 'noadb' /proc/cmdline; then
+    acm_start >/tmp/acm-setup.log 2>&1 &
+else
+    adb_start >/tmp/adb-setup.log 2>&1 &
+fi
+
+# Internal eMMC runtime PM: this eMMC hangs on resume. Keep it active so
+# Linux never issues PART_CONFIG switches after an autosuspend.
+for p in /sys/class/mmc_host/mmc0 /sys/class/mmc_host/mmc0/mmc0:0001 \
+         /sys/block/mmcblk0/device; do
+    echo on > "$p/power/control" 2>/dev/null || true
+done
+
+splash_detect_rotate
+splash_begin
+
+# WiFi bring-up: never mount or switch to the SD rootfs.  The test shell and
+# the WLAN driver stay entirely in initramfs, with firmware under
+# /lib/firmware.  This branch must stay before the rootfs mount below.
+
+bt_bringup() {
+    # 在 WiFi 驱动加载后、NetworkManager 连接前把 BT 拉起来。此时 connsys
+    # 还比较空闲，BT 任务能在几百毫秒内就绪；等 NM 连上 WiFi 后再拉 BT，
+    # 固件要几十秒才回第一条命令，内核的 HCI_Reset 会超时。
+    # 清掉旧版本遗留的服务，避免第二个 bridge 抢 /dev/stpbt。
+    rm -f /sysroot/etc/systemd/system/armdeck-bt.service \
+          /sysroot/etc/systemd/system/multi-user.target.wants/armdeck-bt.service 2>/dev/null || true
+    msg "BT: loading modules + bridge"
+    cd /lib/modules/$(uname -r) || return 1
+    # 用 modprobe 走 modules.dep，依赖（crypto/WMT）才会按顺序加载
+    modprobe ecc 2>/dev/null || true
+    modprobe ecdh_generic 2>/dev/null || true
+    modprobe bluetooth 2>/dev/null || true
+    modprobe wmt_drv 2>/dev/null || true
+    insmod bt_drv_6785.ko 2>/dev/null || true
+    # MTK 固件把 Sync Train 能力位报成支持但拒绝 0x0c77，屏蔽这一位，
+    # 让内核/BlueZ 都跳过该命令。另外固件把 Supported Commands 的
+    # octet 26/27 报成 0，内核会漏掉 LE Advertising Report 事件位，
+    # 导致 LE 扫描什么都收不到；这个 quirk 在 bluetooth.ko 里强制补上。
+    insmod hci_vhci.ko broken_sync_train=1 broken_le_supported_commands=1 2>/dev/null || true
+    sleep 1
+    [ -e /dev/stpbt ] || { msg "BT: /dev/stpbt missing"; cd /; return 1; }
+    # BD 地址从 nvdata 的 APCFG/APRDEB/BT_Addr 读取（前 6 字节），
+    # 由 bridge 用 MTK vendor 0xFC1A 下发给固件。nvdata 在 WiFi
+    # bring-up 时已经只读挂载在 /mnt/nvdata。
+    BT_MAC=""
+    if [ -r /mnt/nvdata/APCFG/APRDEB/BT_Addr ]; then
+        BT_MAC=$(dd if=/mnt/nvdata/APCFG/APRDEB/BT_Addr bs=1 count=6 2>/dev/null | \
+                 od -An -tx1 | tr -d ' \n')
+    fi
+
+    # 后台运行：固件就绪可能要几十秒，不能阻塞系统启动。bridge 会在
+    # 确认芯片能回 HCI 之后才创建 hci0。
+    if [ -n "$BT_MAC" ]; then
+        msg "BT: BD address from nvdata: $BT_MAC"
+        /bin/btstp-bridge --bdaddr "$BT_MAC" >/tmp/btbridge.log 2>&1 &
+    else
+        msg "BT: BT_Addr missing, using bridge default"
+        /bin/btstp-bridge >/tmp/btbridge.log 2>&1 &
+    fi
+    msg "BT: bridge started, waiting for hci0"
+    # 等内核自动初始化完成再切 root，避免 BlueZ 启动时和内核的
+    # 自动 power-on 抢同一个控制器（表现为 0x0c77 EBUSY）。
+    # 最多 30 秒；正常情况下几秒内 hci0 就出现。
+    i=0
+    while [ $i -lt 60 ]; do
+        [ -d /sys/class/bluetooth/hci0 ] && break
+        sleep 0.5
+        i=$((i+1))
+    done
+    tick "hci0 wait done iters=$i hci0=$([ -d /sys/class/bluetooth/hci0 ] && echo yes || echo no)"
+    sleep 3
+    cd /
+    return 0
+}
+
+wifi_bringup() {
+    msg "WiFi: loading modules"
+    cd /lib/modules/$(uname -r) || return 1
+    # 旧版验证过的顺序：SSPM → BTIF/CONNADP → WMT → WiFi 固件。
+    # CONN 电源门（clk-mt6785-pg）已编进内核，不再需要单独加载。
+    modprobe sspm 2>/dev/null || true
+    modprobe btif_drv 2>/dev/null || true
+    modprobe connadp 2>/dev/null || true
+    modprobe wmt_drv 2>/dev/null || true
+    modprobe wmt_chrdev_wifi 2>/dev/null || true
+    # wlan_drv_gen4m snapshots the WMT EMI base at module init, so
+    # /bin/wmt_init must run before it is loaded.  Keep its output in the
+    # kernel log: without it a failing ioctl is completely silent.
+    /bin/wmt_init >/dev/kmsg 2>&1
+    WMT_RC=$?
+    [ "$WMT_RC" = 0 ] || msg "WiFi: wmt_init rc=$WMT_RC"
+    modprobe wlan_drv_gen4m 2>/dev/null || true
+
+    # Air Mini 需要 nvdata 里的校准/MAC；Konkr 不依赖，跳过
+    do_nvdata=0
+    case "$BOARD_MODEL" in
+        *"Pocket Air Mini"*|*pocketair-mini*) do_nvdata=1 ;;
+    esac
+    if [ "$do_nvdata" = 1 ]; then
+        # Inject this unit's Wi-Fi NVRAM (factory MAC / TX power / country).
+        # gen4m protocol: write(/dev/wmtWifi, "WR-BUF:NVRAM" + 2048 bytes).
+        # Locate the nvdata partition generically: the eMMC is mmcblk0 on
+        # Konkr but mmcblk1 on the Air Mini, so never hardcode the number.
+        find_partlabel() {
+            _label="$1"
+            for _b in /sys/block/mmcblk*; do
+                [ -e "$_b" ] || continue
+                case "${_b##*/}" in
+                    *boot*|*rpmb) continue ;;
+                esac
+                # nvdata lives on the eMMC; never pick the SD card.
+                [ "$(cat "$_b/device/type" 2>/dev/null)" = "MMC" ] || continue
+                for _u in "$_b"/*/uevent; do
+                    [ -e "$_u" ] || continue
+                    if grep -q "^PARTNAME=$_label$" "$_u" 2>/dev/null; then
+                        _pdir="${_u%/uevent}"
+                        echo "/dev/${_pdir##*/}"
+                        return 0
+                    fi
+                done
+            done
+            if [ -e "/dev/disk/by-partlabel/$_label" ]; then
+                echo "/dev/disk/by-partlabel/$_label"
+                return 0
+            fi
+            return 1
+        }
+        NVDATA_DEV="$(find_partlabel nvdata || true)"
+        if [ -n "$NVDATA_DEV" ]; then
+            mkdir -p /mnt/nvdata
+            if mount -t ext4 -o ro,noload "$NVDATA_DEV" /mnt/nvdata 2>/dev/null || \
+               mount -t ext4 -o ro "$NVDATA_DEV" /mnt/nvdata 2>/dev/null; then
+                NVRAM_FILE=/mnt/nvdata/APCFG/APRDEB/WIFI
+                if [ -r "$NVRAM_FILE" ]; then
+                    { printf "WR-BUF:NVRAM"; dd if="$NVRAM_FILE" bs=1 count=2048 2>/dev/null; } > /tmp/nvram.bin
+                    i=0
+                    while [ $i -lt 5 ]; do
+                        dd if=/tmp/nvram.bin of=/dev/wmtWifi bs=2060 count=1 2>/dev/null && break
+                        sleep 0.2
+                        i=$((i+1))
+                    done
+                fi
+            fi
+        fi
+    fi
+
+    msg "WiFi: power on"
+    echo 1 > /dev/wmtWifi 2>/dev/null || true
+    # wlan0 由 SDIO/固件异步创建，这里只等 6 秒；真没起来也不阻塞启动，
+    # systemd 起来后 NetworkManager 会在网卡出现时接管。
+    i=0
+    while [ $i -lt 60 ]; do
+        [ -e /sys/class/net/wlan0 ] && break
+        sleep 0.1
+        i=$((i+1))
+    done
+    tick "wifi wait done iters=$i wlan0=$([ -e /sys/class/net/wlan0 ] && echo yes || echo no)"
+
+    # Regulatory domain: default world ("00"). Override by writing a code
+    # (e.g. "CN") to /etc/wireless-regdom. Needs an `iw` binary; the
+    # initramfs has none, so the rootfs service applies it after boot.
+    REGDOM=00
+    for f in /etc/wireless-regdom /sysroot/etc/wireless-regdom; do
+        [ -r "$f" ] && { REGDOM=$(cat "$f" 2>/dev/null); break; }
+    done
+    if command -v iw >/dev/null 2>&1; then
+        iw reg set "$REGDOM" 2>/dev/null || true
+    fi
+
+    cd /
+    if [ -e /sys/class/net/wlan0 ]; then
+        msg "WiFi: wlan0 ready"
+        return 0
+    fi
+    msg "WiFi: wlan0 not found"
+    return 1
+}
+
+qcom_bringup() {
+    msg "QCOM: loading modules"
+    cd /lib/modules/$(uname -r) || return 1
+    # 音频栈：q6*/snd-soc-* 可以早加载（会 defer 到 ADSP），这样 ADSP 起来
+    # 时 GPR/APR 服务已经注册，PDR audio_pd 才能正常走完。
+    # 但 qcom_q6v5_pas 本身必须留到 rootfs 阶段：它在 initramfs 里加载时
+    # 找不到 /lib/firmware 里的 adsp.mdt，probe 直接失败且不会重试。
+    for m in qcom-battmgr pwm-fan qcom-hv-haptics rsinput \
+             pinctrl-sm8650-lpass-lpi soundwire-bus soundwire-qcom regmap-sdw \
+             snd-soc-qcom-common snd-soc-qcom-sdw \
+             snd-soc-wcd-mbhc snd-soc-wcd-common snd-soc-wcd-classh \
+             snd-soc-wcd939x-sdw snd-soc-wcd939x snd-soc-wsa884x \
+             snd-soc-lpass-macro-common snd-soc-lpass-rx-macro snd-soc-lpass-tx-macro \
+             snd-soc-lpass-wsa-macro snd-soc-lpass-va-macro \
+             q6core q6afe q6afe-clocks q6afe-dai q6asm q6asm-dai q6adm \
+             q6prm q6prm-clocks snd-q6apm snd-q6dsp-common q6apm-dai q6apm-lpass-dais q6routing \
+             pwrseq-qcom-wcn pci-pwrctrl-pwrseq \
+             btqca hci-uart ath12k ath12k_wifi7 ; do
+        modprobe "$m" 2>/dev/null || true
+    done
+    i=0
+    while [ $i -lt 150 ]; do
+        [ -e /sys/class/net/wlan0 ] && break
+        sleep 0.1
+        i=$((i+1))
+    done
+    i=0
+    while [ $i -lt 50 ]; do
+        [ -d /sys/class/bluetooth/hci0 ] && break
+        sleep 0.1
+        i=$((i+1))
+    done
+    cd /
+    msg "QCOM: wlan0=$([ -e /sys/class/net/wlan0 ] && echo yes || echo no) hci0=$([ -d /sys/class/bluetooth/hci0 ] && echo yes || echo no) fb0=$([ -e /dev/fb0 ] && echo yes || echo no)"
+    [ -e /proc/fb ] && msg "QCOM: fb=$(cat /proc/fb 2>/dev/null | tr '\n' ' ')"
+    return 0
+}
+
+drm_bringup() {
+    msg "DRM: loading modules"
+    cd /lib/modules/$(uname -r) || return 1
+    # These modules live in kernel/... inside the initramfs, so use modprobe
+    # (modules.dep is shipped) instead of insmod with a flat filename.
+    # mt6577_auxadc is not a display driver, but loading it retries the
+    # deferred-probe list, which also unblocks the MTK DRM components.
+    modprobe mt6577_auxadc 2>/dev/null || true
+    modprobe cec 2>/dev/null || true
+    modprobe drm_display_helper 2>/dev/null || true
+    modprobe drm_dma_helper 2>/dev/null || true
+    modprobe mediatek-drm 2>/dev/null || true
+
+    # mediatek-drm now defers drm_client_setup() to system_long_wq so the
+    # first fbdev atomic commit cannot deadlock with deferred_probe_work.
+    # Wait for the DRM framebuffer before handing over to systemd, otherwise
+    # SDDM can start while fbcon is still unbound.
+    # The MT6785 DRM components bind about 16 s after modprobe and the
+    # fbdev work is queued another 2 s later, so 8 s is not enough.  Wait
+    # up to 30 s; the loop exits as soon as mediatekdrmfb appears.
+    i=0
+    while [ $i -lt 300 ]; do
+        grep -q mediatekdrmfb /proc/fb 2>/dev/null && break
+        sleep 0.1
+        i=$((i+1))
+    done
+
+    cd /
+    if grep -q mediatekdrmfb /proc/fb 2>/dev/null; then
+        msg "DRM: fb0 ready ($(cat /proc/fb | tr '\n' ' '))"
+        return 0
+    fi
+    msg "DRM: framebuffer not ready (continuing boot)"
+    return 1
+}
+
+# MTK audio: the AFE (mt8183-audio) is built in, while the
+# mt6785 machine/card driver is a module on both KPA and Air Mini.
+# KPA additionally needs the AW88166 codec module, which must be loaded
+# before the machine driver so the card probes once with all components
+# present.  This runs before the initdebug stop as well, so the card can
+# be verified while still in initramfs.
+if [ "$BOARD_PLATFORM" = mtk ]; then
+    case "$BOARD_COMPAT" in
+    konkr,pocket-advance*)
+        modprobe snd-soc-aw88166 2>/dev/null || true
+        ;;
+    esac
+    modprobe mt6785-mt6359 2>/dev/null || true
+fi
+
+if grep -q 'initdebug' /proc/cmdline && ! grep -q 'debugdump' /proc/cmdline; then
+    # The USB ACM node is created asynchronously by configfs/mtu3.  Do not
+    # exec a shell with a missing /dev/ttyGS0, otherwise init exits and the
+    # device enters a boot loop before it can print anything.
+    mdev -s 2>/dev/null || true
+    msg "initdebug: initramfs-only 停住（adb 已启动，可 adb shell 进来）"
+
+    if [ "$BOARD_PLATFORM" = qcom ]; then
+        qcom_bringup &
+    else
+        wifi_bringup &
+    fi
+
+    # ttyGS0 由 USB gadget 异步创建，Odin3 的 DWC3 上可能比 init 晚十几秒。
+    # 不能只检查一次，否则 shell 永远不会出现。后台最多等 60 秒，出现即起 shell。
+    (
+        i=0
+        while [ $i -lt 600 ]; do
+            if [ -e /dev/ttyGS0 ]; then
+                $BB sh -i </dev/ttyGS0 >/dev/ttyGS0 2>&1
+                break
+            fi
+            sleep 0.1
+            i=$((i+1))
+        done
+    ) &
+
+    stage "initramfs (adb ready)"
+    while true; do sleep 5; done
+fi
+
+# Filesystem helpers needed before switch_root.  mt6360-regulator is now
+# built into the kernel, so the SD supplies (VMCH/VMC) are registered by the
+# time we get here; no modprobe is needed for it.
+cd /lib/modules/$(uname -r) || true
+for m in overlay exfat vfat usb-storage uas btrfs nls_cp437 nls_iso8859-1 nls_utf8 arm_smmu; do
+    modprobe "$m" 2>/dev/null || true
+done
+cd / || true
+# Give the built-in MT6360 regulator/MFD probe a moment to settle before
+# looking for the SD card.
+sleep 1
+mdev -s 2>/dev/null || true
+
+# 盘分类：INTERNAL（eMMC / UFS / NVMe 等非可移除）/ SD（可移除或 mmc 的 SD 卡）
+dev_class() {
+    local b=$1 rem type real
+    rem=$(cat "$b/removable" 2>/dev/null || true)
+    type=$(cat "$b/device/type" 2>/dev/null || true)
+    if [ "$type" = "SD" ] || [ "$rem" = "1" ]; then
+        echo SD
+        return 0
+    fi
+    case "${b##*/}" in
+        mmcblk*) echo INTERNAL; return 0 ;;
+    esac
+    real=$(readlink -f "$b" 2>/dev/null || true)
+    case "$real" in
+        *usb*) echo SD; return 0 ;;
+    esac
+    echo INTERNAL
+}
+
+# 整盘下的所有分区（mmcblk0p1 / sda1 / nvme0n1p1 都支持）
+part_dirs() {
+    local b=$1 id=${1##*/} p
+    for p in "$b"/"$id"p* "$b"/"$id"[0-9]*; do
+        [ -e "$p/partition" ] || continue
+        printf '%s\n' "$p"
+    done | sort -u
+}
+
+# 分区 -> 所属整盘（/dev/mmcblk0p2 -> /dev/mmcblk0，/dev/sda2 -> /dev/sda）
+part_parent_dev() {
+    local p
+    p=$(readlink -f "/sys/class/block/${1##*/}" 2>/dev/null || true)
+    [ -n "$p" ] || { printf '%s\n' "$1"; return 0; }
+    p=${p%/*}
+    printf '/dev/%s\n' "${p##*/}"
+}
+
+is_btrfs_part() {
+    [ "$(dd if="$1" bs=1 skip=$((0x10040)) count=8 2>/dev/null)" = "_BHRfS_M" ]
+}
+
+# 有些内核不会给短 GPT 名（ESP）生成 PARTNAME uevent；用 FAT32 卷标兜底。
+# Some kernels omit PARTNAME uevent for short GPT names; fall back to FAT label.
+is_esp_fat_label() {
+    [ "$(dd if="$1" bs=1 skip=43 count=11 2>/dev/null)" = "ARMDECK_ESP" ]
+}
+
+find_part() {
+    label="$1"
+    parent="${2:-}"
+
+    # 两分区布局：GPT 名 ESP / ARMDECK。
+    # 2-partition layout: GPT names ESP / ARMDECK.
+    local wants want b u dev name
+    if [ -n "${ROOT_WANT:-}" ]; then
+        wants="$ROOT_WANT"
+    else
+        wants="SD INTERNAL"
+    fi
+    for want in $wants; do
+        for b in /sys/block/*; do
+            [ -e "$b/dev" ] || continue
+            case "${b##*/}" in
+                loop*|ram*|zram*|dm-*|md-*|sr*|*boot*|*rpmb) continue ;;
+            esac
+            [ "$(dev_class "$b")" = "$want" ] || continue
+            if [ -n "$parent" ] && [ "/dev/${b##*/}" != "$parent" ]; then
+                continue
+            fi
+            for u in $(part_dirs "$b"); do
+                dev="/dev/${u##*/}"
+                [ -e "$dev" ] || continue
+                name="$(sed -n 's/^PARTNAME=//p' "$u/uevent" 2>/dev/null | head -n 1)"
+                case "$label" in
+                    ESP|ARMDECK_ESP)
+                        if [ "$name" != "ESP" ] && [ "$name" != "ARMDECK_ESP" ]; then
+                            is_esp_fat_label "$dev" || continue
+                        fi
+                        ;;
+                    ARMDECK)
+                        # 根/数据分区（btrfs，GPT 名 ARMDECK）
+                        [ "$name" = "ARMDECK" ] || continue
+                        is_btrfs_part "$dev" || continue
+                        ;;
+                    *)
+                        [ "$name" = "$label" ] || continue
+                        ;;
+                esac
+                echo "$dev"
+                return 0
+            done
+        done
+    done
+    return 1
+}
+
+# ===========================================================================
+# initramfs Recovery
+# ===========================================================================
+# 状态文件存放在 ESP 的 armdeck-state/ 下，不放进 ARMDECK/，这样 update-boot
+# 替换启动目录时不会丢掉 pending/tries/slot。
+# State lives in ESP armdeck-state/, outside ARMDECK/, so update-boot replacing
+# the boot directory does not lose pending/tries/slot.
+RECOVERY_ESP_MNT=/mnt/esp
+RECOVERY_STATE_DIR=armdeck-state
+RECOVERY_DATA_MNT=/mnt/btrfs
+RECOVERY_RESET_MNT=/mnt/reset
+RECOVERY_USB_MNT=/mnt/usb
+RECOVERY_MAX_TRIES=2
+RECOVERY_KEY_SCAN_MS=500
+RECOVERY_KEY_HOLD_MS=800
+# 默认支持：音量加(KEY_VOLUMEUP=115)、Select(BTN_SELECT=314)、Start(BTN_START=315)。
+# 不同机型方向键/音量键来源不同，按住其中任意一个即可。
+# Defaults: Volume Up (KEY_VOLUMEUP=115), Select (BTN_SELECT=314), Start (BTN_START=315).
+RECOVERY_KEY_CODES="115 314 315"
+# 默认根只读，避免用户误改系统文件；/home 与 /var 独立子卷保持可写。
+# Default root is read-only to prevent accidental system changes; /home and /var stay rw.
+SYSTEM_MODE="ro"
+ROOTDEV=""
+ESPDEV=""
+DATADEV=""
+RECOVERY_REASON=""
+RECOVERY_TRIGGER=""
+RECOVERY_NOTICE=""
+RECOVERY_CHOICE=""
+RECOVERY_DEFAULT_ITEM=continue
+RECOVERY_LANG=zh
+RECOVERY_OFFLINE_COUNT=0
+RECOVERY_HOME_MOUNTED=0
+RECOVERY_MTP_G=/sys/kernel/config/usb_gadget/armdeck
+RECOVERY_MTP_CFG_DIR=/sys/kernel/config/usb_gadget/armdeck/configs/c.1
+RECOVERY_MTP_FFS=/dev/usb-ffs/mtp
+RECOVERY_MTP_CFG=/tmp/armdeck-mtpd.conf
+RECOVERY_MTP_ACTIVE=0
+RECOVERY_MTP_DIRS=0
+RECOVERY_MTP_ERROR=""
+RECOVERY_MTP_INSTANCE=""
+BOOT_SLOT=A
+BOOT_PENDING=0
+BOOT_TRIES=0
+HAS_AB_OVERLAY=0
+HAS_A_OVERLAY=0
+HAS_B_OVERLAY=0
+HAS_A_ROOTFS=0
+HAS_B_ROOTFS=0
+SLOT_A_KIB=0
+SLOT_B_KIB=0
+ESPDEV=""
+ROOTDEV=""
+DATADEV=""
+OVERLAY_SUBVOL=""
+BOOT_ERROR=""
+
+# 过滤可能破坏 SPEC 分隔符的字符。
+# Strip characters that would break the SPEC field separator.
+recovery_sanitize() {
+    printf '%s' "$1" | tr -d '\r\n|'
+}
+
+# 按当前 Recovery 语言返回中文或英文文案。
+# Return Chinese or English UI text based on the current Recovery language.
+recovery_rt() {
+    if [ "$RECOVERY_LANG" = en ]; then
+        printf '%s' "$2"
+    else
+        printf '%s' "$1"
+    fi
+}
+
+recovery_mount_esp() {
+    [ -n "${ESPDEV:-}" ] || ESPDEV="$(find_part ARMDECK_ESP || true)"
+    [ -n "${ESPDEV:-}" ] || return 1
+    mkdir -p "$RECOVERY_ESP_MNT" 2>/dev/null || true
+    if awk -v m="$RECOVERY_ESP_MNT" '$2 == m { found=1 } END { exit !found }' /proc/mounts 2>/dev/null; then
+        return 0
+    fi
+    mount -t vfat -o rw "$ESPDEV" "$RECOVERY_ESP_MNT" 2>/dev/null
+}
+
+recovery_umount_esp() {
+    awk -v m="$RECOVERY_ESP_MNT" '$2 == m { found=1 } END { exit !found }' /proc/mounts 2>/dev/null &&
+        umount "$RECOVERY_ESP_MNT" 2>/dev/null || true
+}
+
+recovery_state_read_raw() {
+    local name=$1 f v
+    for f in "$RECOVERY_ESP_MNT/$RECOVERY_STATE_DIR/$name" \
+             "$RECOVERY_ESP_MNT/$RECOVERY_STATE_DIR/$name.bak"; do
+        [ -r "$f" ] || continue
+        v=$(tr -d '[:space:]' < "$f" 2>/dev/null | head -c 32 || true)
+        if [ -n "$v" ]; then
+            printf '%s' "$v"
+            return 0
+        fi
+    done
+    return 1
+}
+
+recovery_state_load() {
+    BOOT_SLOT=A
+    BOOT_PENDING=0
+    BOOT_TRIES=0
+    # 首次启动/无 state 文件时默认只读 / default read-only when state is missing.
+    SYSTEM_MODE=ro
+    local v
+    if recovery_mount_esp; then
+        v="$(recovery_state_read_raw slot || true)"
+        case "$v" in A|B) BOOT_SLOT=$v ;; esac
+        v="$(recovery_state_read_raw pending || true)"
+        if [ "$v" = 1 ]; then BOOT_PENDING=1; else BOOT_PENDING=0; fi
+        v="$(recovery_state_read_raw tries || true)"
+        case "$v" in
+            ''|*[!0-9]*) BOOT_TRIES=0 ;;
+            *) BOOT_TRIES=$v ;;
+        esac
+        v="$(recovery_state_read_raw language || true)"
+        case "$v" in
+            zh|en) RECOVERY_LANG=$v ;;
+        esac
+        v="$(recovery_state_read_raw system-mode || true)"
+        case "$v" in
+            ro|rw) SYSTEM_MODE=$v ;;
+            *) SYSTEM_MODE=ro ;;
+        esac
+    fi
+    return 0
+}
+
+recovery_state_write_file() {
+    local name=$1 val=$2 dir="$RECOVERY_ESP_MNT/$RECOVERY_STATE_DIR"
+    printf '%s\n' "$val" > "$dir/.$name.new" 2>/dev/null || return 1
+    sync
+    mv -f "$dir/.$name.new" "$dir/$name" 2>/dev/null || return 1
+    # 保留一份备份，FAT32 掉电后主文件空/损坏时还能读回。
+    # Keep a backup copy for power loss on FAT32.
+    printf '%s\n' "$val" > "$dir/.$name.bak.new" 2>/dev/null || return 1
+    sync
+    mv -f "$dir/.$name.bak.new" "$dir/$name.bak" 2>/dev/null || true
+    return 0
+}
+
+recovery_state_save() {
+    recovery_mount_esp || return 1
+    mkdir -p "$RECOVERY_ESP_MNT/$RECOVERY_STATE_DIR" 2>/dev/null || return 1
+    recovery_state_write_file slot "$BOOT_SLOT" || return 1
+    if [ "$BOOT_PENDING" = 1 ]; then
+        recovery_state_write_file pending 1 || return 1
+    else
+        recovery_state_write_file pending 0 || return 1
+    fi
+    recovery_state_write_file tries "$BOOT_TRIES" || return 1
+    case "$RECOVERY_LANG" in
+        en) recovery_state_write_file language en || return 1 ;;
+        *)  recovery_state_write_file language zh || return 1 ;;
+    esac
+    sync
+    return 0
+}
+
+recovery_find_data_dev() {
+    if [ -n "${DATADEV:-}" ] && [ -b "$DATADEV" ]; then
+        return 0
+    fi
+    if [ -z "${ROOTDEV:-}" ]; then
+        ROOTDEV="$(find_part ARMDECK || true)"
+    fi
+    if [ -n "${ROOTDEV:-}" ] && [ -b "$ROOTDEV" ]; then
+        DATADEV="$ROOTDEV"
+    fi
+    [ -n "${DATADEV:-}" ] && [ -b "$DATADEV" ]
+}
+
+recovery_probe_overlay() {
+    HAS_AB_OVERLAY=0
+    HAS_A_OVERLAY=0
+    HAS_B_OVERLAY=0
+    HAS_A_ROOTFS=0
+    HAS_B_ROOTFS=0
+    SLOT_A_KIB=0
+    SLOT_B_KIB=0
+    recovery_find_data_dev || return 1
+    mkdir -p "$RECOVERY_DATA_MNT" 2>/dev/null || true
+    awk -v m="$RECOVERY_DATA_MNT" '$2 == m { found=1 } END { exit !found }' /proc/mounts 2>/dev/null &&
+        umount "$RECOVERY_DATA_MNT" 2>/dev/null || true
+    if ! mount -t btrfs -o subvolid=5,noatime "$DATADEV" "$RECOVERY_DATA_MNT" 2>/dev/null; then
+        return 1
+    fi
+    local slot img part sz ov
+    for slot in A B; do
+        img="$RECOVERY_DATA_MNT/system/ARMDECKSYS.$slot"
+        part="$RECOVERY_DATA_MNT/system/ARMDECKSYS.$slot.part"
+        ov="$RECOVERY_DATA_MNT/@overlay$slot"
+        eval "HAS_${slot}_OVERLAY=0"
+        eval "HAS_${slot}_ROOTFS=0"
+        if [ -d "$ov" ]; then
+            eval "HAS_${slot}_OVERLAY=1"
+        fi
+        if [ -f "$img" ] && \
+           [ "$(dd if="$img" bs=4 count=1 2>/dev/null || true)" = hsqs ]; then
+            eval "HAS_${slot}_ROOTFS=1"
+        fi
+        sz=0
+        [ -f "$img" ] && sz=$((sz + ($(stat -c '%s' "$img" 2>/dev/null || echo 0) + 1023) / 1024))
+        [ -f "$part" ] && sz=$((sz + ($(stat -c '%s' "$part" 2>/dev/null || echo 0) + 1023) / 1024))
+        if [ -d "$ov" ]; then
+            ov=$(du -sk "$ov" 2>/dev/null | cut -f1 || true)
+            case "$ov" in ''|*[!0-9]*) ov=0 ;; esac
+            sz=$((sz + ov))
+        fi
+        eval "SLOT_${slot}_KIB=$sz"
+    done
+    # 只有 A/B 两槽的 overlay 和 rootfs 都真正可用时才算双槽可用。
+    # A/B is considered dual-slot only when both overlays and rootfs images are ready.
+    if [ "$HAS_A_OVERLAY" = 1 ] && [ "$HAS_A_ROOTFS" = 1 ] && \
+       [ "$HAS_B_OVERLAY" = 1 ] && [ "$HAS_B_ROOTFS" = 1 ]; then
+        HAS_AB_OVERLAY=1
+    fi
+    umount "$RECOVERY_DATA_MNT" 2>/dev/null || true
+    return 0
+}
+
+recovery_slot_ready() {
+    case "$1" in
+        A) [ "$HAS_A_OVERLAY" = 1 ] && [ "$HAS_A_ROOTFS" = 1 ] ;;
+        B) [ "$HAS_B_OVERLAY" = 1 ] && [ "$HAS_B_ROOTFS" = 1 ] ;;
+        *) return 1 ;;
+    esac
+}
+
+# 返回当前正常且会被挂载的槽位：优先 ESP state 的 slot；若其镜像/overlay 损坏，
+# 则按 mount_rootfs_once 的回退方向确认另一槽。两槽都不可用则失败。
+# Return the healthy active slot: prefer ESP state slot, fall back if broken;
+# fail if neither slot is usable.
+recovery_active_slot() {
+    local cand other
+    if [ "$BOOT_SLOT" = B ]; then cand=B; other=A; else cand=A; other=B; fi
+    if recovery_slot_ready "$cand"; then
+        printf '%s' "$cand"
+        return 0
+    fi
+    if recovery_slot_ready "$other"; then
+        printf '%s' "$other"
+        return 0
+    fi
+    return 1
+}
+
+recovery_fmt_kib() {
+    local kib=$1
+    case "$kib" in ''|*[!0-9]*) kib=0 ;; esac
+    if [ "$kib" -ge 1048576 ]; then
+        printf '%s.%s GiB' "$((kib / 1048576))" "$(( (kib % 1048576) * 10 / 1048576 ))"
+    elif [ "$kib" -ge 1024 ]; then
+        printf '%s MiB' "$(( (kib + 1023) / 1024 ))"
+    else
+        printf '%s KiB' "$kib"
+    fi
+}
+
+recovery_notice_begin() {
+    RECOVERY_NOTICE=""
+}
+
+recovery_notice_add() {
+    if [ -n "$RECOVERY_NOTICE" ]; then
+        RECOVERY_NOTICE="$RECOVERY_NOTICE
+$1"
+    else
+        RECOVERY_NOTICE="$1"
+    fi
+}
+
+recovery_notice_add_rt() {
+    recovery_notice_add "$(recovery_rt "$1" "$2")"
+}
+
+recovery_kill_splash_helpers() {
+    if [ -n "${SPLASHKEY_PID:-}" ]; then
+        kill "$SPLASHKEY_PID" 2>/dev/null || true
+        SPLASHKEY_PID=""
+    fi
+    $BB killall splashkey >/dev/null 2>&1 || true
+}
+
+recovery_prepare_display() {
+    if [ ! -e /dev/fb0 ]; then
+        if [ "$BOARD_PLATFORM" = mtk ]; then
+            msg "recovery: bringing up MTK DRM for recovery UI"
+            drm_bringup >/tmp/recovery-drm.log 2>&1 || true
+            mdev -s 2>/dev/null || true
+        else
+            i=0
+            while [ $i -lt 150 ] && [ ! -e /dev/fb0 ]; do
+                sleep 0.1
+                i=$((i+1))
+            done
+            mdev -s 2>/dev/null || true
+        fi
+    fi
+    [ -e /dev/fb0 ]
+}
+
+recovery_own_framebuffer() {
+    # 静音控制台并解绑 fbcon，避免内核日志覆盖 Recovery UI。
+    # Quiet the console and unbind fbcon so kernel logs do not cover the UI.
+    echo 1 > /proc/sys/kernel/printk 2>/dev/null || true
+    echo 0 > /sys/class/vtconsole/vtcon1/bind 2>/dev/null || true
+    echo 0 > /sys/class/vtconsole/vtcon0/bind 2>/dev/null || true
+}
+
+recovery_mount_home() {
+    mkdir -p /home 2>/dev/null || true
+    if awk -v m="/home" '$2 == m { found=1 } END { exit !found }' /proc/mounts 2>/dev/null; then
+        return 0
+    fi
+    recovery_find_data_dev || return 1
+    if mount -t btrfs -o subvol=@home,noatime,compress=zstd "$DATADEV" /home 2>/dev/null || \
+       mount -t btrfs -o subvol=@home,noatime "$DATADEV" /home 2>/dev/null; then
+        RECOVERY_HOME_MOUNTED=1
+        return 0
+    fi
+    msg "recovery: cannot mount @home for offline update dirs"
+    return 1
+}
+
+recovery_umount_home() {
+    if [ "${RECOVERY_HOME_MOUNTED:-0}" = 1 ]; then
+        umount /home 2>/dev/null || true
+        RECOVERY_HOME_MOUNTED=0
+    fi
+}
+
+# 扫描 /home 下所有普通用户目录，准备 /home/<user>/armdeckupd。
+# Scan all regular user homes and prepare /home/<user>/armdeckupd.
+recovery_prepare_update_dirs() {
+    : > /tmp/recovery-update-dirs 2>/dev/null || true
+    RECOVERY_MTP_DIRS=0
+    local d name uid gid upd
+    for d in /home/*; do
+        [ -d "$d" ] || continue
+        name=${d##*/}
+        case "$name" in
+            .*|lost+found) continue ;;
+        esac
+        uid=$(stat -c '%u' "$d" 2>/dev/null || true)
+        gid=$(stat -c '%g' "$d" 2>/dev/null || true)
+        case "$uid" in ''|*[!0-9]*) continue ;; esac
+        case "$gid" in ''|*[!0-9]*) gid=$uid ;; esac
+        [ "$uid" -ge 1000 ] || continue
+        upd="$d/armdeckupd"
+        mkdir -p "$upd" 2>/dev/null || continue
+        chown "$uid:$gid" "$upd" 2>/dev/null || true
+        chmod 0755 "$upd" 2>/dev/null || true
+        printf '%s|%s|%s|%s\n' "$upd" "$name" "$uid" "$gid" >> /tmp/recovery-update-dirs
+        RECOVERY_MTP_DIRS=$((RECOVERY_MTP_DIRS + 1))
+    done
+    return 0
+}
+
+recovery_mtp_bind_udc() {
+    local g=$1 udc=$2 i=0
+    while [ "$i" -lt 20 ]; do
+        echo "$udc" > "$g/UDC" 2>/dev/null || true
+        if [ "$(cat "$g/UDC" 2>/dev/null || true)" = "$udc" ]; then
+            return 0
+        fi
+        sleep 0.2
+        i=$((i+1))
+    done
+    return 1
+}
+
+# 拆除 Recovery MTP function 并恢复 adb+acm gadget（adbd 不重启）。
+# Remove Recovery MTP function and restore the adb+acm gadget without restarting adbd.
+recovery_mtp_cleanup_gadget() {
+    local g="$RECOVERY_MTP_G" cfg="$RECOVERY_MTP_CFG_DIR" udc d
+    udc="$(cat "$g/UDC" 2>/dev/null || true)"
+    [ -n "$udc" ] || udc="$(ls /sys/class/udc 2>/dev/null | head -n 1 || true)"
+    echo "" > "$g/UDC" 2>/dev/null || true
+    sleep 0.2
+    $BB killall armdeck-mtpd >/dev/null 2>&1 || true
+    rm -f "$cfg/ffs.mtp" 2>/dev/null || true
+    umount "$RECOVERY_MTP_FFS" 2>/dev/null || umount -l "$RECOVERY_MTP_FFS" 2>/dev/null || true
+    for d in "$g"/functions/ffs.mtp*; do
+        [ -d "$d" ] || continue
+        rmdir "$d" 2>/dev/null || true
+    done
+    echo 0x4ee7 > "$g/idProduct" 2>/dev/null || true
+    printf 'adb+acm' > "$cfg/strings/0x409/configuration" 2>/dev/null || true
+    if [ -n "$udc" ]; then
+        recovery_mtp_bind_udc "$g" "$udc" || true
+    fi
+    return 0
+}
+
+# 在 Recovery 的 adb+acm gadget 上增加 MTP function，默认导出各用户的 armdeckupd。
+# Add an MTP function to the Recovery adb+acm gadget, exporting each user's armdeckupd.
+recovery_mtp_start() {
+    RECOVERY_MTP_ACTIVE=0
+    RECOVERY_MTP_ERROR=""
+    RECOVERY_MTP_INSTANCE=""
+    local g="$RECOVERY_MTP_G" cfg="$RECOVERY_MTP_CFG_DIR"
+    local udc rid inst i default_uid="" default_gid="" upd name uid gid
+    [ -x /bin/armdeck-mtpd ] || { RECOVERY_MTP_ERROR="responder missing"; return 1; }
+    if [ "$RECOVERY_MTP_DIRS" -le 0 ]; then
+        RECOVERY_MTP_ERROR="no offline dir"
+        msg "recovery MTP: no /home/*/armdeckupd directory"
+        return 1
+    fi
+    i=0
+    while [ "$i" -lt 30 ] && [ ! -d "$cfg" ]; do
+        sleep 0.1
+        i=$((i+1))
+    done
+    if [ ! -d "$cfg" ]; then
+        RECOVERY_MTP_ERROR="no USB gadget"
+        return 1
+    fi
+
+    {
+        echo "loop_on_disconnect 1"
+        echo "usb_functionfs_mode 0x1"
+        echo 'usb_dev_path   "/dev/usb-ffs/mtp/ep0"'
+        echo 'usb_epin_path  "/dev/usb-ffs/mtp/ep1"'
+        echo 'usb_epout_path "/dev/usb-ffs/mtp/ep2"'
+        echo 'usb_epint_path "/dev/usb-ffs/mtp/ep3"'
+        echo "usb_max_packet_size 0x200"
+        echo 'interface "MTP"'
+        printf 'manufacturer "%s"\n' "$BOARD_VENDOR"
+        echo 'product "ArmDeck Recovery"'
+        printf 'serial "armdeck-recovery-%s"\n' "$BOARD_HOSTNAME"
+        echo 'mtp_extensions "microsoft.com: 1.0; android.com: 1.0;"'
+        echo 'perceived_device_type 0x5'
+        echo 'show_hidden_files 0x0'
+        echo 'umask 022'
+        default_uid=$(head -n 1 /tmp/recovery-update-dirs 2>/dev/null | cut -d'|' -f3)
+        default_gid=$(head -n 1 /tmp/recovery-update-dirs 2>/dev/null | cut -d'|' -f4)
+        echo "default_uid ${default_uid:-0}"
+        echo "default_gid ${default_gid:-0}"
+        while IFS='|' read -r upd name uid gid; do
+            [ -d "$upd" ] || continue
+            printf 'storage "%s" "armdeckupd (%s)" "rw,uid=%s,gid=%s"\n' \
+                "$upd" "$name" "${uid:-$default_uid}" "${gid:-$default_gid}"
+        done < /tmp/recovery-update-dirs
+    } > "$RECOVERY_MTP_CFG" 2>/dev/null || {
+        RECOVERY_MTP_ERROR="config write failed"
+        return 1
+    }
+
+    udc="$(cat "$g/UDC" 2>/dev/null || true)"
+    [ -n "$udc" ] || udc="$(ls /sys/class/udc 2>/dev/null | head -n 1 || true)"
+    if [ -z "$udc" ]; then
+        RECOVERY_MTP_ERROR="no UDC"
+        return 1
+    fi
+
+    echo "" > "$g/UDC" 2>/dev/null || true
+    sleep 0.2
+    umount "$RECOVERY_MTP_FFS" 2>/dev/null || true
+    rid=$(cat /proc/sys/kernel/random/uuid 2>/dev/null | tr -d '-' | cut -c1-8)
+    [ -n "$rid" ] || rid=$$
+    inst="mtp$rid"
+    mkdir -p "$g/functions/ffs.$inst" "$RECOVERY_MTP_FFS" 2>/dev/null || {
+        RECOVERY_MTP_ERROR="functionfs setup failed"
+        recovery_mtp_cleanup_gadget
+        return 1
+    }
+    if ! mount -t functionfs "$inst" "$RECOVERY_MTP_FFS" 2>/dev/null || \
+       [ ! -e "$RECOVERY_MTP_FFS/ep0" ]; then
+        RECOVERY_MTP_ERROR="functionfs mount failed"
+        recovery_mtp_cleanup_gadget
+        return 1
+    fi
+
+    /bin/armdeck-mtpd -conf "$RECOVERY_MTP_CFG" >/tmp/armdeck-mtpd.log 2>&1 &
+    i=0
+    while [ "$i" -lt 60 ]; do
+        [ -e "$RECOVERY_MTP_FFS/ep1" ] && break
+        sleep 0.1
+        i=$((i+1))
+    done
+    if [ ! -e "$RECOVERY_MTP_FFS/ep1" ]; then
+        RECOVERY_MTP_ERROR="responder start failed"
+        recovery_mtp_cleanup_gadget
+        return 1
+    fi
+
+    ln -sfn "$g/functions/ffs.$inst" "$cfg/ffs.mtp" 2>/dev/null || true
+    echo 0x4ee2 > "$g/idProduct" 2>/dev/null || true
+    printf 'adb+mtp+acm' > "$cfg/strings/0x409/configuration" 2>/dev/null || true
+    if ! recovery_mtp_bind_udc "$g" "$udc"; then
+        RECOVERY_MTP_ERROR="UDC bind failed"
+        recovery_mtp_cleanup_gadget
+        return 1
+    fi
+    RECOVERY_MTP_ACTIVE=1
+    RECOVERY_MTP_INSTANCE=$inst
+    msg "recovery MTP: on (dirs=$RECOVERY_MTP_DIRS, udc=$udc, inst=$inst)"
+    return 0
+}
+
+recovery_mtp_stop() {
+    [ "${RECOVERY_MTP_ACTIVE:-0}" = 1 ] || return 0
+    recovery_mtp_cleanup_gadget || true
+    RECOVERY_MTP_ACTIVE=0
+    RECOVERY_MTP_INSTANCE=""
+    msg "recovery MTP: stopped"
+    return 0
+}
+
+recovery_mtp_status_text() {
+    if [ "$RECOVERY_MTP_ACTIVE" = 1 ]; then
+        if [ "$RECOVERY_LANG" = en ]; then
+            printf 'on, update dirs: %s' "$RECOVERY_MTP_DIRS"
+        else
+            printf '已开启（%s 个离线目录）' "$RECOVERY_MTP_DIRS"
+        fi
+    elif [ -n "$RECOVERY_MTP_ERROR" ]; then
+        local err_txt="$RECOVERY_MTP_ERROR"
+        case "$RECOVERY_MTP_ERROR" in
+            "no offline dir") err_txt="$(recovery_rt "无离线目录" "no offline dir")" ;;
+            "responder missing") err_txt="$(recovery_rt "缺少响应器" "responder missing")" ;;
+            "no USB gadget") err_txt="$(recovery_rt "USB 未就绪" "USB gadget not ready")" ;;
+        esac
+        if [ "$RECOVERY_LANG" = en ]; then
+            printf 'unavailable (%s)' "$err_txt"
+        else
+            printf '不可用（%s）' "$err_txt"
+        fi
+    else
+        recovery_rt "未开启" "off"
+    fi
+}
+
+recovery_yesno() {
+    if [ "$1" = 1 ]; then
+        recovery_rt "有" "yes"
+    else
+        recovery_rt "无" "no"
+    fi
+}
+
+recovery_reason_text() {
+    local raw="${RECOVERY_REASON:-user request}" n
+    case "$raw" in
+        "user request")
+            recovery_rt "用户请求" "user request"
+            ;;
+        "cmdline armdeck.recovery")
+            recovery_rt "命令行 armdeck.recovery" "cmdline armdeck.recovery"
+            ;;
+        "ESP recovery.flag")
+            recovery_rt "ESP 标记 recovery.flag" "ESP recovery.flag"
+            ;;
+        "key hold ("*)
+            recovery_rt "开机按住触发键（$RECOVERY_KEY_CODES）"                 "key hold (codes $RECOVERY_KEY_CODES)"
+            ;;
+        "boot-failed ("*)
+            n=$(printf '%s' "$raw" |
+                sed -n 's/^boot-failed (\([0-9][0-9]*\) tries)$/\1/p')
+            [ -n "$n" ] || n=$((RECOVERY_MAX_TRIES + 1))
+            recovery_rt "连续启动失败（$n 次）" "boot failed ($n tries)"
+            ;;
+        "mount failed: "*)
+            n=${raw#mount failed: }
+            recovery_rt "挂载失败：$n" "mount failed: $n"
+            ;;
+        *)
+            printf '%s' "$raw"
+            ;;
+    esac
+}
+
+recovery_build_spec() {
+    local esp_cur=0 esp_prev=0 slot line cur_txt prev_txt reason_txt mtp_txt other_slot active_guard active_show del_confirm del_confirm2 del_blocked other_kib del_size req_file
+    if recovery_mount_esp; then
+        [ -d "$RECOVERY_ESP_MNT/ARMDECK" ] && esp_cur=1
+        [ -d "$RECOVERY_ESP_MNT/ARMDECK.prev" ] && esp_prev=1
+    fi
+    recovery_probe_overlay >/dev/null 2>&1 || true
+    active_guard="$(recovery_active_slot || true)"
+    active_show="$BOOT_SLOT"
+    [ -n "$active_guard" ] && active_show="$active_guard"
+    if [ "$HAS_AB_OVERLAY" = 1 ]; then
+        slot="$(recovery_rt "A/B（当前 @overlay$active_show）"             "A/B (active @overlay$active_show)")"
+    elif [ -n "$active_guard" ]; then
+        slot="$(recovery_rt "单槽可用（当前 @overlay$active_guard）"             "single slot (active @overlay$active_guard)")"
+    else
+        slot="$(recovery_rt "未知（无法读取 ARMDECK_DATA）"             "unknown (ARMDECK_DATA unreadable)")"
+    fi
+    cur_txt="$(recovery_yesno "$esp_cur")"
+    prev_txt="$(recovery_yesno "$esp_prev")"
+    reason_txt="$(recovery_reason_text)"
+    mtp_txt="$(recovery_mtp_status_text)"
+    if [ "$active_show" = B ]; then other_slot=A; else other_slot=B; fi
+    if [ "$other_slot" = A ]; then other_kib="$SLOT_A_KIB"; else other_kib="$SLOT_B_KIB"; fi
+    del_size="$(recovery_fmt_kib "${other_kib:-0}")"
+    req_file="$RECOVERY_ESP_MNT/$RECOVERY_STATE_DIR/update-request.json"
+    del_blocked=0
+    if [ "$BOOT_PENDING" = 1 ] || [ -f "$req_file" ] || [ -f "$req_file.bak" ]; then
+        del_blocked=1
+    fi
+    if [ "$del_blocked" = 1 ]; then
+        del_confirm="$(recovery_rt "有未完成的更新请求，请先清除/取消更新后再删除。" "An update request is pending; clear/cancel the update before deleting.")"
+        del_confirm2="$del_confirm"
+    elif [ -n "$active_guard" ]; then
+        del_confirm="$(recovery_rt "已确认当前正常使用槽位：$active_guard。将删除另一槽（$other_slot）的系统镜像 system/ARMDECKSYS.$other_slot 与持久层 @overlay$other_slot 内文件，预计释放约 $del_size。删除后无法回滚或切换到槽 $other_slot；/home、/var、/etc 共享数据不会删除。" "Confirmed active healthy slot: $active_guard. Delete the other slot ($other_slot) system image system/ARMDECKSYS.$other_slot and files in persistent layer @overlay$other_slot, freeing about $del_size. Slot $other_slot cannot be rolled back or switched to afterwards; shared /home, /var and /etc data is preserved.")"
+        del_confirm2="$(recovery_rt "再次确认：永久删除槽 $other_slot 的系统与持久层文件（约 $del_size），删除后无法回滚或切换到槽 $other_slot；/home、/var、/etc 共享数据保留。" "Confirm again: permanently delete slot $other_slot system and persistent-layer files (~$del_size). Slot $other_slot cannot be rolled back or switched to afterwards; shared /home, /var and /etc data is preserved.")"
+    else
+        del_confirm="$(recovery_rt "无法确认当前正常使用的槽位，删除操作将被拒绝。" "Cannot confirm the active healthy slot; deletion will be refused.")"
+        del_confirm2="$del_confirm"
+    fi
+    {
+        printf 'LANG|%s\n' "$RECOVERY_LANG"
+        printf 'TITLE|%s\n' "$(recovery_rt 'ArmDeck 恢复模式' 'ArmDeck Recovery')"
+        printf 'STATUS|%s: %s\n' "$(recovery_rt '系统层' 'overlay')" \
+            "$(recovery_sanitize "$slot")"
+        printf 'STATUS|%s: %s %s, %s %s, %s %s/%s\n' \
+            "$(recovery_rt '启动状态' 'boot')" \
+            "$(recovery_rt '槽位' 'slot')" "$BOOT_SLOT" \
+            "$(recovery_rt '待确认' 'pending')" "$BOOT_PENDING" \
+            "$(recovery_rt '尝试' 'tries')" "$BOOT_TRIES" "$RECOVERY_MAX_TRIES"
+        printf 'STATUS|%s: %s=%s, %s=%s\n' \
+            "$(recovery_rt '启动分区' 'esp')" \
+            "$(recovery_rt '当前' 'current')" "$cur_txt" \
+            "$(recovery_rt '上一版' 'previous')" "$prev_txt"
+        printf 'STATUS|%s: %s\n' "$(recovery_rt '原因' 'reason')" \
+            "$(recovery_sanitize "$reason_txt")"
+        printf 'STATUS|MTP: %s\n' "$(recovery_sanitize "$mtp_txt")"
+        printf 'ITEM|continue|%s|\n' "$(recovery_rt '继续启动' 'Continue boot')"
+        printf 'ITEM|slot|%s|\n' \
+            "$(recovery_rt '切换系统层槽位（A / B）' 'Switch overlay slot (A / B)')"
+        printf 'ITEM|rollback|%s|%s\n' \
+            "$(recovery_rt '回滚到上一版（启动文件 + 系统层）' 'Roll back last update (boot + overlay)')" \
+            "$(recovery_rt '将交换 ESP 的 ARMDECK.prev 并切换到另一个系统层槽位，然后重启。' 'Roll back ESP ARMDECK.prev and active overlay slot, then reboot.')"
+        printf 'ITEM|offline|%s|\n' \
+            "$(recovery_rt '扫描离线更新（home 目录 / USB / SD）' 'Scan offline update (home dirs / USB / SD)')"
+        printf 'ITEM|reset_overlay|%s|%s\n' \
+            "$(recovery_rt '重置当前系统层（保留 /home）' 'Reset active overlay (keep /home)')" \
+            "$(recovery_rt '将清空当前系统层的 upper/work。/home 和另一个系统层槽位会保留，同时清除启动待确认计数。' 'Erase active overlay upper/work. /home and the other overlay slot are preserved. Boot pending/tries will be cleared.')"
+        printf 'ITEM|delete_other_slot|%s|%s|red|%s\n' \
+            "$(recovery_rt '删除另一槽的系统和持久层文件' "Delete other slot's system + persistent layer files")" \
+            "$del_confirm" "$del_confirm2"
+        printf 'ITEM|clear_pending|%s|\n' \
+            "$(recovery_rt '清除启动待确认 / 尝试计数' 'Clear boot pending / tries')"
+        printf 'ITEM|logs|%s|\n' \
+            "$(recovery_rt '导出恢复日志到 ESP / USB' 'Export recovery logs to ESP / USB')"
+        printf 'ITEM|shell|%s|\n' \
+            "$(recovery_rt '打开 USB 串口终端（ADB 保持可用）' 'Open USB serial shell (ADB stays on)')"
+        printf 'ITEM|language|%s|\n' \
+            "$(recovery_rt '切换语言：English' 'Switch language: 中文')"
+        printf 'ITEM|reboot|%s|\n' "$(recovery_rt '重启' 'Reboot')"
+        printf 'ITEM|poweroff|%s|\n' "$(recovery_rt '关机' 'Power off')"
+        if [ -n "$RECOVERY_NOTICE" ]; then
+            printf '%s\n' "$RECOVERY_NOTICE" | while IFS= read -r line; do
+                [ -n "$line" ] && printf 'NOTICE|%s\n' "$(recovery_sanitize "$line")"
+            done
+        fi
+        printf 'HINT|%s\n' "$(recovery_rt '方向键 / 音量键  上下选择    A / 回车  确认    B / Esc  取消' 'D-PAD / VOL  Up Down    A / Enter  Select    B / Esc  Cancel')"
+        printf 'DEFAULT|%s\n' "$RECOVERY_DEFAULT_ITEM"
+    } > /tmp/recovery.spec
+}
+
+recovery_run_ui() {
+    rm -f /tmp/recovery-choice
+    recovery_build_spec
+    if [ -x /bin/armdeck-recovery ] && [ -e /dev/fb0 ]; then
+        if ! /bin/armdeck-recovery --rotate "${SPLASH_ROTATE:-1}" \
+                --spec /tmp/recovery.spec --choice /tmp/recovery-choice \
+                >/tmp/recovery-ui.out 2>/tmp/recovery-ui.err; then
+            msg "recovery: framebuffer UI returned an error"
+        fi
+    fi
+    if [ ! -s /tmp/recovery-choice ]; then
+        # 没有可用 framebuffer 时保留 ADB 入口：adb shell 后写 choice 文件即可。
+        # Without a framebuffer keep an ADB escape hatch via the choice file.
+        msg "recovery: UI unavailable; use adb shell and write /tmp/recovery-choice"
+        (
+            i=0
+            while [ $i -lt 600 ]; do
+                if [ -e /dev/ttyGS0 ]; then
+                    $BB sh -i </dev/ttyGS0 >/dev/ttyGS0 2>&1 || true
+                    break
+                fi
+                sleep 0.1
+                i=$((i+1))
+            done
+        ) &
+        while [ ! -s /tmp/recovery-choice ]; do
+            sleep 0.2
+        done
+    fi
+    RECOVERY_CHOICE="$(head -n 1 /tmp/recovery-choice 2>/dev/null | tr -d '[:space:]' || true)"
+    rm -f /tmp/recovery-choice
+}
+
+recovery_action_slot() {
+    recovery_notice_begin
+    recovery_state_load
+    if ! recovery_probe_overlay; then
+        recovery_notice_add_rt "无法读取 ARMDECK_DATA，系统层槽位不可用。" \
+            "Cannot read ARMDECK_DATA; overlay slots unavailable."
+        return 0
+    fi
+    local active="" target=""
+    active="$(recovery_active_slot || true)"
+    if [ -z "$active" ]; then
+        recovery_notice_add_rt "无法确认当前正常使用的槽位，已取消切换。" \
+            "Cannot confirm the active healthy slot; switch aborted."
+        return 0
+    fi
+    if [ "$active" = B ]; then target=A; else target=B; fi
+    if ! recovery_slot_ready "$target"; then
+        recovery_notice_add_rt "目标槽（$target）系统镜像不存在，无法切换。" \
+            "Target slot ($target) system image is missing; cannot switch."
+        return 0
+    fi
+    BOOT_SLOT=$target
+    BOOT_PENDING=0
+    BOOT_TRIES=0
+    if recovery_state_save; then
+        recovery_notice_add_rt "下次启动将使用 @overlay$BOOT_SLOT。" \
+            "Next boot will use @overlay$BOOT_SLOT."
+        recovery_notice_add_rt "启动待确认 / 尝试计数已清除。" \
+            "Boot pending/tries cleared."
+    else
+        recovery_notice_add_rt "已在内存中切换槽位，但写入 ESP 启动状态失败。" \
+            "Switched in memory, but writing boot state to ESP failed."
+    fi
+    return 0
+}
+
+recovery_action_clear_pending() {
+    BOOT_PENDING=0
+    BOOT_TRIES=0
+    recovery_notice_begin
+    if recovery_state_save; then
+        recovery_notice_add_rt "启动待确认 / 尝试计数已清除。" \
+            "Boot pending/tries cleared."
+    else
+        recovery_notice_add_rt "写入 ESP 启动状态失败。" \
+            "Failed to write boot state to ESP."
+    fi
+    return 0
+}
+
+recovery_action_language() {
+    if [ "$RECOVERY_LANG" = en ]; then
+        RECOVERY_LANG=zh
+    else
+        RECOVERY_LANG=en
+    fi
+    recovery_notice_begin
+    if recovery_state_save; then
+        recovery_notice_add_rt "界面语言已切换为中文。" \
+            "Language switched to English."
+    else
+        recovery_notice_add_rt "界面语言已切换为中文（状态写入失败，重启后不保留）。" \
+            "Language switched to English (state write failed; not persisted)."
+    fi
+    return 0
+}
+
+recovery_reboot() {
+    recovery_mtp_stop || true
+    recovery_umount_home || true
+    sync
+    msg "recovery: reboot requested"
+    if [ -x /bin/armdeck-reboot-syscall ]; then
+        /bin/armdeck-reboot-syscall reboot 2>/dev/null || true
+    fi
+    $BB reboot -f 2>/dev/null || reboot -f 2>/dev/null || true
+    while true; do sleep 5; done
+}
+
+recovery_poweroff() {
+    recovery_mtp_stop || true
+    recovery_umount_home || true
+    sync
+    msg "recovery: poweroff requested"
+    if [ -x /bin/armdeck-reboot-syscall ]; then
+        /bin/armdeck-reboot-syscall poweroff 2>/dev/null || true
+    fi
+    $BB poweroff -f 2>/dev/null || poweroff -f 2>/dev/null || true
+    while true; do sleep 5; done
+}
+
+recovery_action_rollback() {
+    recovery_notice_begin
+    local esp_rolled=0 slot_rolled=0 target="" active="" old_slot=""
+    recovery_state_load
+    if ! recovery_probe_overlay; then
+        recovery_notice_add_rt "无法读取 ARMDECK_DATA，已取消回滚。" \
+            "Cannot read ARMDECK_DATA; rollback aborted."
+        return 0
+    fi
+    active="$(recovery_active_slot || true)"
+    if [ -z "$active" ]; then
+        recovery_notice_add_rt "无法确认当前正常使用的槽位，已取消回滚。" \
+            "Cannot confirm the active healthy slot; rollback aborted."
+        return 0
+    fi
+    old_slot="$active"
+    if [ "$active" = A ]; then target=B; else target=A; fi
+    if ! recovery_slot_ready "$target"; then
+        recovery_notice_add_rt "目标槽（$target）系统镜像不存在，无法回滚。" \
+            "Target slot ($target) system image is missing; cannot roll back."
+        return 0
+    fi
+    slot_rolled=1
+    if recovery_mount_esp; then
+        if [ -d "$RECOVERY_ESP_MNT/ARMDECK.prev" ] && \
+           [ -f "$RECOVERY_ESP_MNT/ARMDECK.prev/Image.gz" ] && \
+           [ -f "$RECOVERY_ESP_MNT/ARMDECK.prev/initramfs.gz" ] && \
+           [ -f "$RECOVERY_ESP_MNT/ARMDECK.prev/dtbs.img" ]; then
+            rm -rf "$RECOVERY_ESP_MNT/ARMDECK.failed" 2>/dev/null || true
+            if [ -d "$RECOVERY_ESP_MNT/ARMDECK" ]; then
+                if mv "$RECOVERY_ESP_MNT/ARMDECK" "$RECOVERY_ESP_MNT/ARMDECK.failed"; then
+                    if mv "$RECOVERY_ESP_MNT/ARMDECK.prev" "$RECOVERY_ESP_MNT/ARMDECK"; then
+                        esp_rolled=1
+                    else
+                        mv "$RECOVERY_ESP_MNT/ARMDECK.failed" "$RECOVERY_ESP_MNT/ARMDECK" 2>/dev/null || true
+                    fi
+                fi
+            else
+                if mv "$RECOVERY_ESP_MNT/ARMDECK.prev" "$RECOVERY_ESP_MNT/ARMDECK"; then
+                    esp_rolled=1
+                fi
+            fi
+            sync
+        fi
+    fi
+    if [ "$esp_rolled" = 0 ] && [ "$slot_rolled" = 0 ]; then
+        recovery_notice_add_rt "没有可回滚的内容。" "Nothing to roll back."
+        recovery_notice_add_rt "需要 ARMDECK.prev 或第二个系统层槽位（A/B）。" \
+            "Need ARMDECK.prev or a second overlay slot (A/B)."
+        return 0
+    fi
+    if [ "$slot_rolled" = 1 ]; then
+        BOOT_SLOT=$target
+    fi
+    BOOT_PENDING=0
+    BOOT_TRIES=0
+    recovery_state_save || true
+    sync
+    msg "recovery: rollback applied (esp=$esp_rolled slot=$slot_rolled slot=$BOOT_SLOT), rebooting"
+    recovery_reboot
+}
+
+recovery_action_reset_overlay() {
+    recovery_notice_begin
+    recovery_state_load
+    if ! recovery_probe_overlay; then
+        recovery_notice_add_rt "无法读取 ARMDECK_DATA，已取消重置。" \
+            "Cannot read ARMDECK_DATA; overlay reset aborted."
+        return 0
+    fi
+    local active="" target=""
+    active="$(recovery_active_slot || true)"
+    if [ -z "$active" ]; then
+        recovery_notice_add_rt "无法确认当前正常使用的槽位，已取消重置。" \
+            "Cannot confirm the active healthy slot; overlay reset aborted."
+        return 0
+    fi
+    target="@overlay$active"
+    mkdir -p "$RECOVERY_RESET_MNT" 2>/dev/null || true
+    umount "$RECOVERY_RESET_MNT" 2>/dev/null || true
+    if ! mount -t btrfs -o "subvol=$target,noatime" "$DATADEV" "$RECOVERY_RESET_MNT" 2>/dev/null; then
+        recovery_notice_add_rt "无法挂载 $target，已取消重置。" \
+            "Cannot mount $target for reset."
+        return 0
+    fi
+    # 只清理当前槽的 upper/work，保留子卷本身、另一槽和 @home。
+    # Clear only active slot upper/work; keep the subvolume, other slot and @home.
+    local ok=1
+    rm -rf "$RECOVERY_RESET_MNT/upper" "$RECOVERY_RESET_MNT/work" 2>/dev/null || ok=0
+    mkdir -p "$RECOVERY_RESET_MNT/upper" "$RECOVERY_RESET_MNT/work" 2>/dev/null || ok=0
+    sync
+    umount "$RECOVERY_RESET_MNT" 2>/dev/null || true
+    if [ "$ok" != 1 ]; then
+        recovery_notice_add_rt "清空 $target 的 upper/work 失败。" \
+            "Failed to clear $target upper/work."
+        return 0
+    fi
+    BOOT_PENDING=0
+    BOOT_TRIES=0
+    recovery_state_save || true
+    recovery_notice_add_rt "已重置 $target，/home 已保留。" \
+        "Reset $target. /home preserved."
+    recovery_notice_add_rt "启动待确认 / 尝试计数已清除，可继续启动或重启。" \
+        "Boot pending/tries cleared. Continue boot or reboot."
+    return 0
+}
+
+recovery_action_delete_other_slot() {
+    recovery_notice_begin
+    recovery_state_load
+    recovery_mount_esp || true
+    local req="$RECOVERY_ESP_MNT/$RECOVERY_STATE_DIR/update-request.json"
+    if [ "$BOOT_PENDING" = 1 ] || [ -f "$req" ] || [ -f "$req.bak" ]; then
+        recovery_notice_add_rt "有未完成的更新请求，请先清除/取消更新后再删除。" \
+            "An update request is pending; clear/cancel the update before deleting."
+        return 0
+    fi
+    if ! recovery_probe_overlay; then
+        recovery_notice_add_rt "无法读取 ARMDECK_DATA，已取消删除。" \
+            "Cannot read ARMDECK_DATA; deletion aborted."
+        return 0
+    fi
+    local active="" other=""
+    active="$(recovery_active_slot || true)"
+    if [ -z "$active" ]; then
+        recovery_notice_add_rt "无法确认当前正常使用的槽位（两槽均不完整），已取消删除。" \
+            "Cannot confirm a healthy active slot (both slots incomplete); deletion aborted."
+        return 0
+    fi
+    if [ "$active" = A ]; then other=B; else other=A; fi
+    if [ "$other" = "$active" ]; then
+        recovery_notice_add_rt "槽位状态异常，已取消删除。" \
+            "Invalid slot state; deletion aborted."
+        return 0
+    fi
+    local state_slot="$BOOT_SLOT"
+    local other_kib="$SLOT_B_KIB" freed_size=""
+    [ "$other" = A ] && other_kib="$SLOT_A_KIB"
+    freed_size="$(recovery_fmt_kib "${other_kib:-0}")"
+    local img="system/ARMDECKSYS.$other"
+    local part="system/ARMDECKSYS.$other.part"
+    local subvol="@overlay$other"
+    local top="$RECOVERY_DATA_MNT"
+    local existed=0 fail_reason="" entry
+    mkdir -p "$top" "$RECOVERY_RESET_MNT" 2>/dev/null || true
+    umount "$RECOVERY_RESET_MNT" 2>/dev/null || true
+    awk -v m="$top" '$2 == m { found=1 } END { exit !found }' /proc/mounts 2>/dev/null &&
+        umount "$top" 2>/dev/null || true
+    if ! mount -t btrfs -o subvolid=5,noatime "$DATADEV" "$top" 2>/dev/null; then
+        recovery_notice_add_rt "无法挂载 ARMDECK_DATA 顶层，已取消删除。" \
+            "Cannot mount ARMDECK_DATA top-level; deletion aborted."
+        return 0
+    fi
+    # 删除前再次确认当前槽的 rootfs 魔数与 overlay 都完整，绝不删除当前槽。
+    # Re-verify active slot rootfs magic and overlay before deleting; never delete active.
+    if [ "$other" = "$active" ] || \
+       [ ! -d "$top/@overlay$active" ] || \
+       [ ! -f "$top/system/ARMDECKSYS.$active" ] || \
+       [ "$(dd if="$top/system/ARMDECKSYS.$active" bs=4 count=1 2>/dev/null || true)" != hsqs ]; then
+        umount "$top" 2>/dev/null || true
+        recovery_notice_add_rt "当前槽 $active 校验失败，已取消删除。" \
+            "Active slot $active validation failed; deletion aborted."
+        return 0
+    fi
+    if [ -f "$top/$img" ] || [ -f "$top/$part" ] || [ -d "$top/$subvol" ]; then
+        existed=1
+    fi
+    if [ "$existed" != 1 ]; then
+        umount "$top" 2>/dev/null || true
+        recovery_notice_add_rt "另一槽（$other）没有可删除的系统镜像或持久层文件。" \
+            "Other slot ($other) has no system image or persistent-layer files to delete."
+        return 0
+    fi
+    if [ -f "$top/$img" ]; then
+        rm -f "$top/$img" 2>/dev/null || fail_reason="$fail_reason $img"
+    fi
+    if [ -f "$top/$part" ]; then
+        rm -f "$top/$part" 2>/dev/null || fail_reason="$fail_reason $part"
+    fi
+    if [ -d "$top/$subvol" ]; then
+        # 只清理另一槽 @overlayX 内的持久层文件，保留当前槽、@home、@var、@etc upper。
+        # Clear only files inside the other slot's @overlayX; keep active slot and shared data.
+        /bin/armdeck-update helper btrfs-subvol-set-ro "$top/$subvol" 0 2>/dev/null || true
+        if mount -t btrfs -o "subvol=$subvol,noatime" "$DATADEV" "$RECOVERY_RESET_MNT" 2>/dev/null; then
+            for entry in "$RECOVERY_RESET_MNT"/* "$RECOVERY_RESET_MNT"/.[!.]* "$RECOVERY_RESET_MNT"/..?*; do
+                [ -e "$entry" ] || [ -L "$entry" ] || continue
+                rm -rf "$entry" 2>/dev/null || fail_reason="$fail_reason @overlay$other"
+            done
+            sync
+            umount "$RECOVERY_RESET_MNT" 2>/dev/null || fail_reason="$fail_reason @overlay$other-umount"
+        else
+            fail_reason="$fail_reason @overlay$other-mount"
+        fi
+    fi
+    sync
+    umount "$top" 2>/dev/null || true
+    if [ -n "$fail_reason" ]; then
+        recovery_notice_add_rt "删除槽 $other 失败：$fail_reason。当前槽 $active 状态和文件未改动。" \
+            "Deletion of slot $other failed:$fail_reason. Active slot $active files and state were left unchanged."
+        return 0
+    fi
+    # 删除成功后写入 ESP 状态：若 state slot 与 active 不一致则修正；清掉指向已删槽的 prev_slot。
+    # After success update ESP state: correct slot to active; clear prev_slot pointing to deleted slot.
+    local prev="" state_err=0 slot_fixed=0 prev_cleared=0
+    BOOT_SLOT=$active
+    BOOT_TRIES=0
+    if [ "$state_slot" != "$active" ]; then slot_fixed=1; fi
+    if recovery_mount_esp; then
+        prev="$(recovery_state_read_raw prev_slot || true)"
+        if [ "$prev" = "$other" ]; then
+            if recovery_state_write_file prev_slot none; then
+                prev_cleared=1
+            else
+                state_err=1
+            fi
+        fi
+        recovery_state_save || state_err=1
+    else
+        state_err=1
+    fi
+    recovery_probe_overlay >/dev/null 2>&1 || true
+    recovery_notice_add_rt "已删除槽 $other 的系统与持久层文件，预计释放约 $freed_size。" \
+        "Deleted slot $other system and persistent-layer files, freeing about $freed_size."
+    recovery_notice_add_rt "已确认当前槽 $active 未改动；/home、/var、/etc 共享数据保留。" \
+        "Confirmed active slot $active was not touched; shared /home, /var and /etc data preserved."
+    if [ "$slot_fixed" = 1 ]; then
+        recovery_notice_add_rt "ESP slot 已从 $state_slot 修正为 $active。" \
+            "ESP slot corrected from $state_slot to $active."
+    fi
+    if [ "$prev_cleared" = 1 ]; then
+        recovery_notice_add_rt "prev_slot 已清除（原指向已删除槽 $other）。" \
+            "prev_slot cleared (it pointed to deleted slot $other)."
+    fi
+    if [ "$state_err" = 1 ]; then
+        recovery_notice_add_rt "文件已删除，但 ESP 启动状态写入失败；请检查 ESP 后手动确认 slot/prev_slot。" \
+            "Files were deleted, but writing ESP boot state failed; check ESP and verify slot/prev_slot."
+    fi
+    msg "recovery: deleted slot $other (freed~$freed_size, active=$active, slot_fixed=$slot_fixed, prev_cleared=$prev_cleared, state_err=$state_err)"
+    return 0
+}
+
+recovery_list_removable() {
+    local rootparent="" espparent="" b p dev haspart
+    [ -n "${ROOTDEV:-}" ] && rootparent="$(part_parent_dev "$ROOTDEV" 2>/dev/null || true)"
+    [ -n "${ESPDEV:-}" ] && espparent="$(part_parent_dev "$ESPDEV" 2>/dev/null || true)"
+    for b in /sys/block/*; do
+        [ -e "$b/dev" ] || continue
+        case "${b##*/}" in
+            loop*|ram*|zram*|dm-*|md-*|sr*|*boot*|*rpmb) continue ;;
+        esac
+        [ "$(dev_class "$b")" = SD ] || continue
+        [ "/dev/${b##*/}" = "$rootparent" ] && continue
+        [ "/dev/${b##*/}" = "$espparent" ] && continue
+        haspart=0
+        for p in $(part_dirs "$b"); do
+            haspart=1
+            dev="/dev/${p##*/}"
+            [ "$dev" = "$ROOTDEV" ] && continue
+            [ "$dev" = "$ESPDEV" ] && continue
+            [ -e "$dev" ] && printf '%s\n' "$dev"
+        done
+        if [ "$haspart" = 0 ]; then
+            dev="/dev/${b##*/}"
+            [ -e "$dev" ] && printf '%s\n' "$dev"
+        fi
+    done
+}
+
+recovery_mount_fs() {
+    local dev=$1 dir=$2 mode=${3:-ro} fs
+    for fs in vfat exfat ext4 ext2; do
+        mount -t "$fs" -o "$mode" "$dev" "$dir" 2>/dev/null && return 0
+    done
+    return 1
+}
+
+recovery_export_body() {
+    echo "=== ArmDeck Recovery log ==="
+    date 2>/dev/null || true
+    echo "=== board ==="
+    echo "model=$BOARD_MODEL compatible=$BOARD_COMPAT platform=$BOARD_PLATFORM"
+    uname -a 2>/dev/null || true
+    echo "=== cmdline ==="
+    cat /proc/cmdline 2>/dev/null
+    echo "=== recovery ==="
+    echo "reason=$RECOVERY_REASON trigger=${RECOVERY_TRIGGER:-none} choice=${RECOVERY_CHOICE:-none} lang=$RECOVERY_LANG"
+    echo "slot=$BOOT_SLOT pending=$BOOT_PENDING tries=$BOOT_TRIES has_ab=$HAS_AB_OVERLAY"
+    echo "mtp=$RECOVERY_MTP_ACTIVE dirs=$RECOVERY_MTP_DIRS error=$RECOVERY_MTP_ERROR"
+    echo "=== offline dirs ==="
+    cat /tmp/recovery-update-dirs 2>&1
+    echo "=== partitions ==="
+    cat /proc/partitions 2>/dev/null
+    echo "=== mounts ==="
+    cat /proc/mounts 2>/dev/null
+    echo "=== state files ==="
+    ls -la "$RECOVERY_ESP_MNT/$RECOVERY_STATE_DIR" 2>&1
+    for f in slot pending tries language; do
+        echo "--- $f"
+        cat "$RECOVERY_ESP_MNT/$RECOVERY_STATE_DIR/$f" 2>&1
+    done
+    echo "=== ESP ARMDECK ==="
+    ls -la "$RECOVERY_ESP_MNT/ARMDECK" "$RECOVERY_ESP_MNT/ARMDECK.prev" 2>&1
+    echo "=== init log ==="
+    cat /run/armdeck-init.log 2>&1
+    echo "=== recovery / adb / mtp logs ==="
+    cat /tmp/recovery-drm.log /tmp/recovery-ui.err /tmp/adb-setup.log /tmp/armdeck-mtpd.log 2>&1
+    echo "=== dmesg (tail) ==="
+    dmesg 2>&1 | tail -n 300
+}
+
+recovery_action_export_logs() {
+    recovery_notice_begin
+    local exported=0 dev base
+    if recovery_mount_esp; then
+        if [ -d "$RECOVERY_ESP_MNT/ARMDECK" ] && \
+           recovery_export_body > "$RECOVERY_ESP_MNT/ARMDECK/RECOVERY.log" 2>&1; then
+            sync
+            recovery_notice_add_rt "ESP：ARMDECK/RECOVERY.log" \
+                "ESP: ARMDECK/RECOVERY.log"
+            exported=1
+        elif recovery_export_body > "$RECOVERY_ESP_MNT/ARMDECK-RECOVERY.log" 2>&1; then
+            sync
+            recovery_notice_add_rt "ESP：ARMDECK-RECOVERY.log" \
+                "ESP: ARMDECK-RECOVERY.log"
+            exported=1
+        fi
+    fi
+    mdev -s 2>/dev/null || true
+    for dev in $(recovery_list_removable); do
+        umount "$RECOVERY_USB_MNT" 2>/dev/null || true
+        mkdir -p "$RECOVERY_USB_MNT" 2>/dev/null || true
+        if recovery_mount_fs "$dev" "$RECOVERY_USB_MNT" rw; then
+            base="${dev##*/}"
+            if recovery_export_body > "$RECOVERY_USB_MNT/ARMDECK-RECOVERY.log" 2>&1; then
+                sync
+                recovery_notice_add_rt "USB/SD（$base）：ARMDECK-RECOVERY.log" \
+                    "USB/SD ($base): ARMDECK-RECOVERY.log"
+                exported=1
+            fi
+            umount "$RECOVERY_USB_MNT" 2>/dev/null || true
+        fi
+    done
+    if [ "$exported" = 0 ]; then
+        recovery_notice_add_rt "未找到可写入的目标。" \
+            "No writable destination found."
+        recovery_notice_add_rt "请保持 ESP 可用，或连接可写的 U 盘 / SD 卡。" \
+            "Keep ESP inserted or connect a writable USB/SD."
+    else
+        recovery_notice_add_rt "日志导出完成。" "Log export complete."
+    fi
+    return 0
+}
+
+recovery_action_offline() {
+    recovery_notice_begin
+    recovery_mount_home || true
+    recovery_prepare_update_dirs
+    mdev -s 2>/dev/null || true
+    sleep 1
+    local found=0 detail=0 dev base file size ver upd name uid gid label
+    # 默认离线目录：/home/<user>/armdeckupd（同时由 Recovery MTP 导出）。
+    # Default offline directory: /home/<user>/armdeckupd (also exported over MTP).
+    if [ -s /tmp/recovery-update-dirs ]; then
+        while IFS='|' read -r upd name uid gid; do
+            [ -d "$upd" ] || continue
+            for file in "$upd"/armdeck-offline-*.tar.zst \
+                        "$upd"/armdeck-offline-*.tar.zst.part-001; do
+                [ -f "$file" ] || continue
+                size=$(du -h "$file" 2>/dev/null | cut -f1)
+                if [ "$detail" -lt 6 ]; then
+                    label="/home/$name/armdeckupd/${file##*/}"
+                    if [ "$RECOVERY_LANG" = en ]; then
+                        recovery_notice_add "$label ($size)"
+                    else
+                        recovery_notice_add "$label（$size）"
+                    fi
+                fi
+                detail=$((detail+1))
+                found=$((found+1))
+            done
+            for file in "$upd/armdeck-update/manifest.json" \
+                        "$upd/ARMDECK-UPDATE/manifest.json" \
+                        "$upd/manifest.json"; do
+                [ -f "$file" ] || continue
+                ver=$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
+                      "$file" 2>/dev/null | head -n 1 || true)
+                [ -n "$ver" ] || ver=unknown
+                if [ "$detail" -lt 6 ]; then
+                    label="/home/$name/armdeckupd/${file#$upd/}"
+                    if [ "$RECOVERY_LANG" = en ]; then
+                        recovery_notice_add "$label (version $ver)"
+                    else
+                        recovery_notice_add "$label（版本 $ver）"
+                    fi
+                fi
+                detail=$((detail+1))
+                found=$((found+1))
+            done
+        done < /tmp/recovery-update-dirs
+    fi
+    for dev in $(recovery_list_removable); do
+        umount "$RECOVERY_USB_MNT" 2>/dev/null || true
+        mkdir -p "$RECOVERY_USB_MNT" 2>/dev/null || true
+        if ! recovery_mount_fs "$dev" "$RECOVERY_USB_MNT" ro; then
+            continue
+        fi
+        base="${dev##*/}"
+        for file in "$RECOVERY_USB_MNT"/armdeck-offline-*.tar.zst \
+                    "$RECOVERY_USB_MNT"/armdeck-offline-*.tar.zst.part-001; do
+            [ -f "$file" ] || continue
+            size=$(du -h "$file" 2>/dev/null | cut -f1)
+            if [ "$detail" -lt 6 ]; then
+                recovery_notice_add "$base: ${file##*/} ($size)"
+            fi
+            detail=$((detail+1))
+            found=$((found+1))
+        done
+        for file in "$RECOVERY_USB_MNT/armdeck-update/manifest.json" \
+                    "$RECOVERY_USB_MNT/ARMDECK-UPDATE/manifest.json" \
+                    "$RECOVERY_USB_MNT/manifest.json"; do
+            [ -f "$file" ] || continue
+            ver=$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
+                  "$file" 2>/dev/null | head -n 1 || true)
+            [ -n "$ver" ] || ver=unknown
+            if [ "$detail" -lt 6 ]; then
+                if [ "$RECOVERY_LANG" = en ]; then
+                    recovery_notice_add "$base: ${file#$RECOVERY_USB_MNT/} (version $ver)"
+                else
+                    recovery_notice_add "$base: ${file#$RECOVERY_USB_MNT/}（版本 $ver）"
+                fi
+            fi
+            detail=$((detail+1))
+            found=$((found+1))
+        done
+        umount "$RECOVERY_USB_MNT" 2>/dev/null || true
+    done
+    RECOVERY_OFFLINE_COUNT=$found
+    if [ "$found" = 0 ]; then
+        recovery_notice_begin
+        recovery_notice_add_rt "未发现离线更新包。" \
+            "No offline update bundle found."
+        recovery_notice_add_rt "请将离线包放到 /home/<用户>/armdeckupd" \
+            "Place bundles in /home/<user>/armdeckupd"
+        recovery_notice_add_rt "或插入含离线包的 U 盘 / SD 卡后重试。" \
+            "or insert a USB/SD card with the bundle, then scan again."
+    else
+        recovery_notice_add_rt "发现 $found 个离线更新源。" \
+            "Found $found offline source(s)."
+        recovery_notice_add_rt "安装入口：armdeck-update install --source <介质>" \
+            "Installer hook: armdeck-update install --source <media>"
+        recovery_notice_add_rt "注意：当前构建尚未接入 armdeck-update 引擎。" \
+            "Note: armdeck-update engine is not wired in this build yet."
+    fi
+    return 0
+}
+
+recovery_action_shell() {
+    msg "recovery: opening USB serial shell"
+    i=0
+    while [ $i -lt 150 ]; do
+        if [ -e /dev/ttyGS0 ]; then
+            $BB sh -i </dev/ttyGS0 >/dev/ttyGS0 2>&1 || true
+            return 0
+        fi
+        sleep 0.1
+        i=$((i+1))
+    done
+    recovery_notice_begin
+    recovery_notice_add_rt "未找到 /dev/ttyGS0 串口终端。" \
+        "No /dev/ttyGS0 serial console."
+    recovery_notice_add_rt "仍可通过电脑使用 ADB：adb shell" \
+        "ADB is still available from PC: adb shell"
+    return 0
+}
+
+recovery_update_write_error_ui() {
+    local err="$1"
+    [ -n "$err" ] || err="更新失败"
+    cat > /tmp/update-progress <<EOF
+TITLE|更新失败
+PHASE|错误
+PERCENT|0
+DETAIL|$err
+STATE|error
+ERROR|$err
+EOF
+}
+
+recovery_update_fail() {
+    local err="$1"
+    recovery_update_write_error_ui "$err"
+    rm -f "$RECOVERY_ESP_MNT/$RECOVERY_STATE_DIR/update-request.json" \
+          "$RECOVERY_ESP_MNT/$RECOVERY_STATE_DIR/update-request.json.bak" 2>/dev/null || true
+    sync
+    msg "recovery update failed: $err"
+    RECOVERY_LAST_UPDATE_ERROR="$err"
+    RECOVERY_ACTIVE=0
+    return 1
+}
+
+recovery_auto_update() {
+    local mode version target_slot source_dir source_name updir manifest tar_path
+    local found dev file base rootdev espdev disk rc status err reboot_req apid upid rel
+    RECOVERY_ACTIVE=1
+    RECOVERY_REASON="update-request"
+    RECOVERY_LAST_UPDATE_ERROR=""
+    recovery_kill_splash_helpers
+    recovery_state_load
+    recovery_prepare_display || true
+    recovery_own_framebuffer
+    rm -f /tmp/update-progress /tmp/update-result
+    : > /tmp/update.log
+    printf 'TITLE|正在更新系统\nPHASE|准备更新\nPERCENT|0\nDETAIL|\nSTATE|running\nERROR|\n' > /tmp/update-progress
+    if ! recovery_mount_esp; then
+        recovery_update_fail "无法挂载 ESP"
+        return 1
+    fi
+    if [ ! -x /bin/armdeck-update ]; then
+        recovery_update_fail "缺少 /bin/armdeck-update"
+        return 1
+    fi
+    export ARMDECK_ESP_MNT="$RECOVERY_ESP_MNT"
+    export ARMDECK_STATE_DIR="$RECOVERY_ESP_MNT/$RECOVERY_STATE_DIR"
+    mode="$(/bin/armdeck-update helper request-get mode 2>/dev/null || true)"
+    version="$(/bin/armdeck-update helper request-get version 2>/dev/null || true)"
+    target_slot="$(/bin/armdeck-update helper request-get target_slot 2>/dev/null || true)"
+    source_dir="$(/bin/armdeck-update helper request-get source_dir 2>/dev/null || true)"
+    source_name="$(/bin/armdeck-update helper request-get source_name 2>/dev/null || true)"
+    [ -n "$mode" ] || { recovery_update_fail "更新请求损坏"; return 1; }
+
+    rootdev="$(find_part ARMDECK 2>/dev/null || true)"
+    espdev="$(find_part ARMDECK_ESP 2>/dev/null || true)"
+    ROOTDEV="$rootdev"
+    ESPDEV="$espdev"
+    disk=""
+    [ -n "$rootdev" ] && disk="$(part_parent_dev "$rootdev" 2>/dev/null || true)"
+    [ -z "$disk" ] && [ -n "$espdev" ] && disk="$(part_parent_dev "$espdev" 2>/dev/null || true)"
+    recovery_find_data_dev || true
+
+    export ARMDECK_UPDATE_SCHEMA=1
+    export ARMDECK_UPDATE_STAGE=recovery
+    export ARMDECK_UPDATE_MODE="$mode"
+    export ARMDECK_UPDATE_VERSION="$version"
+    export ARMDECK_HELPER=/bin/armdeck-update
+    export ARMDECK_ESP_MNT="$RECOVERY_ESP_MNT"
+    export ARMDECK_STATE_DIR="$RECOVERY_ESP_MNT/$RECOVERY_STATE_DIR"
+    export ARMDECK_DATA_TOP="$RECOVERY_DATA_MNT"
+    export ARMDECK_USB_MNT="$RECOVERY_USB_MNT"
+    export ARMDECK_TARGET_DISK="$disk"
+    export ARMDECK_ROOT_DEV="$rootdev"
+    export ARMDECK_DATA_DEV="${DATADEV:-}"
+    export ARMDECK_SLOT="${BOOT_SLOT:-A}"
+    export ARMDECK_TARGET_SLOT="$target_slot"
+    export ARMDECK_PREV_SLOT=""
+    export ARMDECK_PROGRESS_FILE=/tmp/update-progress
+    export ARMDECK_RESULT_FILE=/tmp/update-result
+    export ARMDECK_LOG_FILE=/tmp/update.log
+
+    case "$mode" in
+        armdecksys)
+            if [ -z "${DATADEV:-}" ]; then
+                recovery_update_fail "找不到 ARMDECK_DATA 分区"
+                return 1
+            fi
+            mkdir -p "$RECOVERY_DATA_MNT"
+            if ! mount -t btrfs -o subvolid=5,noatime "$DATADEV" "$RECOVERY_DATA_MNT" 2>/dev/null; then
+                recovery_update_fail "无法挂载 ARMDECK_DATA 顶层"
+                return 1
+            fi
+            rel="$source_dir"
+            rel="${rel#/}"
+            updir="$RECOVERY_DATA_MNT/$rel"
+            manifest="$updir/manifest.json"
+            if [ ! -f "$manifest" ]; then
+                recovery_update_fail "找不到已暂存的更新包: $rel"
+                return 1
+            fi
+            export ARMDECK_UPDATE_DIR="$updir"
+            export ARMDECK_UPDATE_MANIFEST="$manifest"
+            ;;
+        image)
+            mdev -s 2>/dev/null || true
+            sleep 1
+            found=""
+            for dev in $(recovery_list_removable); do
+                umount "$RECOVERY_USB_MNT" 2>/dev/null || true
+                mkdir -p "$RECOVERY_USB_MNT"
+                if recovery_mount_fs "$dev" "$RECOVERY_USB_MNT" ro; then
+                    if [ -f "$RECOVERY_USB_MNT/armdeck-update/manifest.json" ]; then
+                        found="dir:$RECOVERY_USB_MNT/armdeck-update"
+                        break
+                    fi
+                    base="${source_name##*/}"
+                    file=""
+                    if [ -n "$base" ]; then
+                        file="$(find "$RECOVERY_USB_MNT" -type f -name "$base" 2>/dev/null | head -n 1)"
+                    fi
+                    if [ -z "$file" ]; then
+                        file="$(find "$RECOVERY_USB_MNT" -type f -name 'armdeck-offline-*.tar' 2>/dev/null | head -n 1)"
+                    fi
+                    if [ -n "$file" ]; then
+                        found="tar:$file"
+                        break
+                    fi
+                    umount "$RECOVERY_USB_MNT" 2>/dev/null || true
+                fi
+            done
+            if [ -z "$found" ]; then
+                recovery_update_fail "未在 USB 设备上找到整卡更新包"
+                return 1
+            fi
+            case "$found" in
+                tar:*)
+                    tar_path="${found#tar:}"
+                    updir=/tmp/armdeck-update-run
+                    rm -rf "$updir"
+                    mkdir -p "$updir"
+                    if ! /bin/armdeck-update helper extract-script "$tar_path" "$updir" >/tmp/update.log 2>&1; then
+                        recovery_update_fail "提取 USB 更新脚本失败"
+                        return 1
+                    fi
+                    manifest="$updir/manifest.json"
+                    export ARMDECK_UPDATE_DIR="$updir"
+                    export ARMDECK_UPDATE_TAR="$tar_path"
+                    export ARMDECK_UPDATE_MANIFEST="$manifest"
+                    ;;
+                dir:*)
+                    updir="${found#dir:}"
+                    manifest="$updir/manifest.json"
+                    export ARMDECK_UPDATE_DIR="$updir"
+                    export ARMDECK_UPDATE_MANIFEST="$manifest"
+                    ;;
+            esac
+            ;;
+        *)
+            recovery_update_fail "未知更新模式: $mode"
+            return 1
+            ;;
+    esac
+
+    msg "recovery update: start mode=$mode version=$version manifest=$manifest"
+    /bin/armdeck-update apply "$manifest" >>/tmp/update.log 2>&1 &
+    apid=$!
+    upid=""
+    if [ -x /bin/armdeck-recovery ] && [ -e /dev/fb0 ]; then
+        /bin/armdeck-recovery --rotate "${SPLASH_ROTATE:-1}" \
+            --progress-file /tmp/update-progress >/tmp/recovery-ui.out 2>/tmp/recovery-ui.err &
+        upid=$!
+    fi
+    wait "$apid"
+    rc=$?
+    status="$(sed -n 's/^status=//p' /tmp/update-result 2>/dev/null | head -n 1)"
+    err="$(sed -n 's/^error=//p' /tmp/update-result 2>/dev/null | head -n 1)"
+    reboot_req="$(sed -n 's/^reboot=//p' /tmp/update-result 2>/dev/null | head -n 1)"
+    if [ "$rc" -ne 0 ] || [ "$status" != "ok" ]; then
+        [ -n "$err" ] || err="更新执行失败 (rc=$rc)"
+        recovery_update_write_error_ui "$err"
+        if [ -n "$upid" ]; then wait "$upid" 2>/dev/null || true; fi
+        recovery_update_fail "$err"
+        return 1
+    fi
+    printf 'TITLE|更新完成\nPHASE|完成\nPERCENT|100\nDETAIL|即将重启\nSTATE|done\nERROR|\n' > /tmp/update-progress
+    if [ -n "$upid" ]; then wait "$upid" 2>/dev/null || true; fi
+    rm -f "$RECOVERY_ESP_MNT/$RECOVERY_STATE_DIR/update-request.json" \
+          "$RECOVERY_ESP_MNT/$RECOVERY_STATE_DIR/update-request.json.bak" 2>/dev/null || true
+    sync
+    if [ "$reboot_req" = "1" ]; then
+        msg "recovery update: complete, rebooting"
+        recovery_reboot
+    fi
+    RECOVERY_ACTIVE=0
+    return 0
+}
+
+recovery_enter() {
+    RECOVERY_REASON="${1:-user request}"
+    RECOVERY_ACTIVE=1
+    recovery_kill_splash_helpers
+    msg "recovery: enter (reason=$RECOVERY_REASON)"
+    tick "recovery: enter ($RECOVERY_REASON)"
+    recovery_state_load
+    # 挂载 @home，准备 /home/<user>/armdeckupd 并通过 MTP 默认导出。
+    # Mount @home, prepare /home/<user>/armdeckupd and export them over MTP.
+    recovery_mount_home || true
+    recovery_prepare_update_dirs
+    recovery_mtp_start || true
+    recovery_prepare_display || true
+    recovery_own_framebuffer
+    RECOVERY_NOTICE=""
+    if [ -n "${RECOVERY_LAST_UPDATE_ERROR:-}" ]; then
+        recovery_notice_begin
+        recovery_notice_add_rt "系统更新失败。" "System update failed."
+        recovery_notice_add_rt "$RECOVERY_LAST_UPDATE_ERROR" "$RECOVERY_LAST_UPDATE_ERROR"
+        RECOVERY_LAST_UPDATE_ERROR=""
+    fi
+    while :; do
+        case "$RECOVERY_REASON" in
+            *boot-failed*|*pending*|*mount*) RECOVERY_DEFAULT_ITEM=rollback ;;
+            *) RECOVERY_DEFAULT_ITEM=continue ;;
+        esac
+        recovery_run_ui
+        local action="$RECOVERY_CHOICE"
+        RECOVERY_NOTICE=""
+        case "$action" in
+            continue)
+                msg "recovery: continue boot"
+                break
+                ;;
+            slot)          recovery_action_slot ;;
+            rollback)      recovery_action_rollback ;;
+            offline)       recovery_action_offline ;;
+            reset_overlay) recovery_action_reset_overlay ;;
+            delete_other_slot) recovery_action_delete_other_slot ;;
+            clear_pending) recovery_action_clear_pending ;;
+            logs)          recovery_action_export_logs ;;
+            shell)         recovery_action_shell ;;
+            language)      recovery_action_language ;;
+            reboot)        recovery_reboot ;;
+            poweroff)      recovery_poweroff ;;
+            '')
+                recovery_notice_begin
+                recovery_notice_add_rt "未选择操作，重新显示界面。" \
+                    "No action selected; retrying UI."
+                ;;
+            *)
+                recovery_notice_begin
+                recovery_notice_add_rt "未知操作：$action" "Unknown action: $action"
+                ;;
+        esac
+        recovery_state_load
+    done
+    recovery_mtp_stop || true
+    recovery_umount_home || true
+    RECOVERY_ACTIVE=0
+    RECOVERY_REASON=""
+    if [ -e /dev/fb0 ]; then redraw || true; fi
+    if [ -x /bin/splashkey ] && [ "$NOSPLASH" != 1 ] && [ -z "${SPLASHKEY_PID:-}" ]; then
+        /bin/splashkey >/dev/null 2>&1 &
+        SPLASHKEY_PID=$!
+    fi
+    tick "recovery: leaving recovery"
+    return 0
+}
+
+recovery_boot_check() {
+    local cmdline kc lang
+    cmdline=" $(cat /proc/cmdline 2>/dev/null || true) "
+    # 高通手柄按键由 rsinput 提供，提前加载以便 Start/Select 也能作为触发键。
+    # QCOM gamepad keys come from rsinput; load it early so Start/Select can trigger.
+    if [ "$BOARD_PLATFORM" = qcom ]; then
+        (
+            cd /lib/modules/$(uname -r) 2>/dev/null || exit 0
+            modprobe qcom-hv-haptics 2>/dev/null || true
+            modprobe rsinput 2>/dev/null || true
+        ) || true
+        mdev -s 2>/dev/null || true
+    fi
+    recovery_state_load
+    # 可选 cmdline 指定 Recovery 语言：armdeck.lang=zh|en。
+    # Optional cmdline Recovery language override: armdeck.lang=zh|en.
+    lang=$(printf '%s\n' "$cmdline" | tr ' ' '\n' |
+        sed -n 's/^armdeck\.lang=\(zh\|en\)$/\1/p' | tail -n 1 || true)
+    case "$lang" in
+        zh|en) RECOVERY_LANG=$lang ;;
+    esac
+    if [ "$BOOT_PENDING" = 1 ]; then
+        BOOT_TRIES=$((BOOT_TRIES + 1))
+        if [ "$BOOT_TRIES" -gt "$RECOVERY_MAX_TRIES" ]; then
+            RECOVERY_TRIGGER="boot-failed ($BOOT_TRIES tries)"
+        else
+            recovery_state_save || true
+        fi
+    fi
+    case "$cmdline" in
+        *" armdeck.recovery "*|*" armdeck.recovery="*)
+            [ -n "$RECOVERY_TRIGGER" ] || RECOVERY_TRIGGER="cmdline armdeck.recovery"
+            ;;
+    esac
+    # 可选 cmdline 覆盖按住键的 linux input code（空格分隔多个 code）。
+    # Optional cmdline override for hold key linux input code(s), space-separated.
+    kc=$(printf '%s\n' "$cmdline" | tr ' ' '\n' |
+        sed -n 's/^armdeck\.recovery_key=\([0-9][0-9]*\)$/\1/p' | tail -n 1 || true)
+    case "$kc" in
+        ''|*[!0-9]*) ;;
+        *) RECOVERY_KEY_CODES=$kc ;;
+    esac
+    if recovery_mount_esp; then
+        if [ -f "$RECOVERY_ESP_MNT/ARMDECK/recovery.flag" ]; then
+            rm -f "$RECOVERY_ESP_MNT/ARMDECK/recovery.flag" 2>/dev/null || true
+            sync
+            [ -n "$RECOVERY_TRIGGER" ] || RECOVERY_TRIGGER="ESP recovery.flag"
+        fi
+        # 自动更新请求优先于按键/菜单触发 / update request takes priority over key/menu
+        if [ -f "$RECOVERY_ESP_MNT/$RECOVERY_STATE_DIR/update-request.json" ]; then
+            RECOVERY_TRIGGER="update-request"
+        fi
+    fi
+    if [ -z "$RECOVERY_TRIGGER" ] && [ -x /bin/armdeck-recovery ]; then
+        if /bin/armdeck-recovery --check-key "$RECOVERY_KEY_SCAN_MS" \
+                "$RECOVERY_KEY_HOLD_MS" $RECOVERY_KEY_CODES; then
+            RECOVERY_TRIGGER="key hold (codes $RECOVERY_KEY_CODES)"
+        fi
+    fi
+    recovery_umount_esp
+    return 0
+}
+
+mount_rootfs_cleanup() {
+    umount /sysroot/etc 2>/dev/null || true
+    umount /sysroot/var 2>/dev/null || true
+    umount /sysroot/home 2>/dev/null || true
+    umount /sysroot 2>/dev/null || true
+    umount /overlay 2>/dev/null || true
+    umount "$RECOVERY_DATA_MNT" 2>/dev/null || true
+    umount /ro 2>/dev/null || true
+    umount /mnt/datatop 2>/dev/null || true
+}
+
+mount_rootfs_once() {
+    mount_rootfs_cleanup
+    BOOT_ERROR=""
+    local new_img="" slot_changed=0 root_ok=0 var_ok=0
+    stage "Looking for rootfs"
+    mkdir -p /mnt/datatop /ro /overlay /home /sysroot "$RECOVERY_DATA_MNT" \
+             "$RECOVERY_RESET_MNT" "$RECOVERY_USB_MNT"
+    DATADEV=""
+    i=0
+    while [ $i -lt 75 ]; do
+        DATADEV="$(find_part ARMDECK || true)"
+        [ -n "$DATADEV" ] && break
+        sleep 0.2
+        i=$((i+1))
+    done
+    if [ -z "$DATADEV" ] || [ ! -b "$DATADEV" ]; then
+        BOOT_ERROR="ARMDECK partition not found"
+        return 1
+    fi
+    mount -t btrfs -o subvolid=5,noatime "$DATADEV" /mnt/datatop 2>/dev/null || true
+
+    # 两分区布局：p1=ESP(FAT32)，p2=ARMDECK(btrfs)，rootfs 在 system/ARMDECKSYS.A/B。
+    # 2-partition layout: p1=ESP FAT32, p2=ARMDECK btrfs; rootfs under system/ARMDECKSYS.A/B.
+    if [ -d /mnt/datatop/system ]; then
+        if [ "$BOOT_SLOT" = "B" ]; then
+            if [ -f /mnt/datatop/system/ARMDECKSYS.B ]; then
+                new_img="system/ARMDECKSYS.B"
+            elif [ -f /mnt/datatop/system/ARMDECKSYS.A ]; then
+                new_img="system/ARMDECKSYS.A"
+                BOOT_SLOT=A; slot_changed=1
+                msg "slot B rootfs unavailable, falling back to slot A"
+            fi
+        else
+            if [ -f /mnt/datatop/system/ARMDECKSYS.A ]; then
+                new_img="system/ARMDECKSYS.A"
+            elif [ -f /mnt/datatop/system/ARMDECKSYS.B ]; then
+                new_img="system/ARMDECKSYS.B"
+                BOOT_SLOT=B; slot_changed=1
+                msg "slot A rootfs unavailable, falling back to slot B"
+            fi
+        fi
+        if [ -n "$new_img" ]; then
+            ROOTDEV="$DATADEV"
+            tick "root partition found: $DATADEV"
+            msg "root partition: $DATADEV ($new_img)"
+            stage "[ OK ] root partition"
+            stage "Mounting squashfs root"
+            if ! mount -t squashfs -o loop,ro "/mnt/datatop/$new_img" /ro; then
+                BOOT_ERROR="cannot loop-mount $new_img"
+                return 1
+            fi
+            root_ok=1
+            msg "squashfs root mounted ($new_img)"
+            tick "squashfs root mounted ($new_img)"
+        fi
+    fi
+
+    if [ "$root_ok" != 1 ]; then
+        BOOT_ERROR="system/ARMDECKSYS.A/B not found on $DATADEV"
+        return 1
+    fi
+    stage "[ OK ] squashfs root"
+    if [ "$slot_changed" = "1" ]; then
+        BOOT_PENDING=0
+        BOOT_TRIES=0
+        recovery_state_save || true
+    fi
+    if ! recovery_probe_overlay; then
+        BOOT_ERROR="cannot mount btrfs top-level $DATADEV"
+        return 1
+    fi
+    if [ "$HAS_AB_OVERLAY" = 1 ]; then
+        case "$BOOT_SLOT" in
+            B) OVERLAY_SUBVOL=@overlayB ;;
+            *) BOOT_SLOT=A; OVERLAY_SUBVOL=@overlayA ;;
+        esac
+    elif [ "$BOOT_SLOT" = B ] && [ "$HAS_B_OVERLAY" = 1 ]; then
+        # 单槽模式（另一槽已从 Recovery 删除）：必须按当前槽选对应 overlay，
+        # 不能因为空 @overlayA 子卷仍存在就误用 A 槽 overlay。
+        # Single-slot mode: pick the active B overlay even if empty @overlayA remains.
+        OVERLAY_SUBVOL=@overlayB
+    elif [ "$HAS_A_OVERLAY" = 1 ]; then
+        OVERLAY_SUBVOL=@overlayA
+    elif [ "$HAS_B_OVERLAY" = 1 ]; then
+        OVERLAY_SUBVOL=@overlayB
+    else
+        BOOT_ERROR="no @overlayA/@overlayB subvolume on $DATADEV"
+        return 1
+    fi
+    # 若上次以 RO 模式运行，当前 @overlayA/B 子卷可能带 btrfs ro 属性；
+    # 启动阶段先恢复可写以挂载 overlay/完成初始化，RO 模式在 switch_root 前再设回。
+    # Clear btrfs ro flag before mounting overlay; RO is re-applied before switch_root.
+    if [ -d "/mnt/datatop/$OVERLAY_SUBVOL" ]; then
+        /bin/armdeck-update helper btrfs-subvol-set-ro \
+            "/mnt/datatop/$OVERLAY_SUBVOL" 0 2>/dev/null || true
+    fi
+    # 兼容旧安装器：把外层 root overlay upper/etc 下遗留的 /etc 覆盖迁移到
+    # SteamOS 风格 @var /etc overlay upper，避免外层 RO 后目录访问 EROFS。
+    # Migrate legacy outer root-overlay /etc overrides into @var /etc overlay upper.
+    if [ -d "/mnt/datatop/$OVERLAY_SUBVOL/upper/etc" ]; then
+        if [ ! -d /mnt/datatop/@var ]; then
+            /bin/armdeck-update helper btrfs-create-subvol /mnt/datatop/@var 2>/dev/null || true
+        fi
+        if [ -d /mnt/datatop/@var ]; then
+            mkdir -p /mnt/datatop/@var/lib/overlays/etc/upper
+            if cp -a "/mnt/datatop/$OVERLAY_SUBVOL/upper/etc/." \
+                    /mnt/datatop/@var/lib/overlays/etc/upper/ 2>/dev/null; then
+                rm -rf "/mnt/datatop/$OVERLAY_SUBVOL/upper/etc"
+                sync
+                msg "migrated legacy root-overlay /etc overrides to @var /etc overlay"
+                tick "migrated /etc overrides to @var"
+            else
+                msg "warning: failed to migrate legacy /etc overrides; keeping original"
+            fi
+        fi
+    fi
+    if ! mount -t btrfs -o "subvol=$OVERLAY_SUBVOL,noatime" "$DATADEV" /overlay; then
+        if [ "$HAS_AB_OVERLAY" = 1 ]; then
+            local alt
+            if [ "$OVERLAY_SUBVOL" = @overlayA ]; then
+                alt=@overlayB
+                BOOT_SLOT=B
+            else
+                alt=@overlayA
+                BOOT_SLOT=A
+            fi
+            if ! mount -t btrfs -o "subvol=$alt,noatime" "$DATADEV" /overlay; then
+                BOOT_ERROR="cannot mount @overlayA/@overlayB from $DATADEV"
+                return 1
+            fi
+            OVERLAY_SUBVOL=$alt
+            BOOT_PENDING=0
+            BOOT_TRIES=0
+            recovery_state_save || true
+        else
+            BOOT_ERROR="cannot mount $OVERLAY_SUBVOL from $DATADEV"
+            return 1
+        fi
+    fi
+    mkdir -p /overlay/upper /overlay/work
+    tick "p2 $OVERLAY_SUBVOL mounted: $DATADEV"
+    # 注意：不要在 initramfs 里播种 @home。此时 p2 可能还没扩到卡尾，
+    # 且 @home 尚未设置 zstd 压缩，复制较大的 home-seed 会把
+    # PluginLoader 等大文件写截断。首启播种统一交给 systemd 的
+    # armdeck-data-init：先扩分区并设置压缩，再从 /usr/share/armdeck/home-seed 播种。
+
+    stage "Mounting overlay root"
+    if ! mount -t overlay overlay \
+        -o lowerdir=/ro,upperdir=/overlay/upper,workdir=/overlay/work /sysroot; then
+        BOOT_ERROR="cannot mount overlay root"
+        return 1
+    fi
+    msg "overlay root mounted ($OVERLAY_SUBVOL)"
+    tick "overlay root mounted ($OVERLAY_SUBVOL)"
+
+    # /home 与 /var 作为独立 rw 子卷挂在 root overlay 之上，
+    # 这样 root 只读时 /home 和 /var 仍可写。
+    # Mount @home/@var separately so RO root still has writable /var.
+    mkdir -p /sysroot/home /sysroot/var
+    if [ ! -d /mnt/datatop/@home ]; then
+        /bin/armdeck-update helper btrfs-create-subvol /mnt/datatop/@home 2>/dev/null || true
+    fi
+    if [ ! -d /mnt/datatop/@var ]; then
+        /bin/armdeck-update helper btrfs-create-subvol /mnt/datatop/@var 2>/dev/null || true
+    fi
+    if ! mount -t btrfs -o subvol=@home,compress=zstd,noatime "$DATADEV" /sysroot/home; then
+        msg "warning: cannot mount @home; continuing without /home"
+    fi
+    if ! mount -t btrfs -o subvol=@var,compress=zstd,noatime "$DATADEV" /sysroot/var; then
+        msg "warning: cannot mount @var; /var stays on root overlay"
+    else
+        var_ok=1
+    fi
+    tick "home/var subvolumes mounted"
+    if [ "$var_ok" = "1" ]; then
+        # SteamOS 风格：/etc 使用独立可写 overlay，upper/work 位于可写的 @var，
+        # 这样根只读时必要的 /etc 写入仍能持久化，而 / 和 /usr 仍受保护。
+        # SteamOS style: /etc gets its own writable overlay backed by @var,
+        # so essential /etc writes persist while / and /usr stay protected.
+        mkdir -p /sysroot/var/lib/overlays/etc/upper \
+                 /sysroot/var/lib/overlays/etc/work
+        if mount -t overlay overlay \
+            -o "lowerdir=/sysroot/etc,upperdir=/sysroot/var/lib/overlays/etc/upper,workdir=/sysroot/var/lib/overlays/etc/work" \
+            /sysroot/etc; then
+            msg "etc overlay mounted (/var/lib/overlays/etc)"
+            tick "etc overlay mounted"
+        else
+            msg "warning: cannot mount /etc overlay; /etc stays on root overlay"
+            tick "etc overlay mount failed"
+        fi
+    fi
+    stage "[ OK ] overlay root"
+    stage "[ OK ] root filesystem"
+    if [ ! -e /sysroot/sbin/init ]; then
+        BOOT_ERROR="rootfs has no /sbin/init"
+        return 1
+    fi
+    return 0
+}
+
+# 读取 ESP 启动状态、检查手动/自动触发条件；按住按键在挂载 rootfs 之前检测。
+# Read ESP boot state and check manual/automatic triggers before mounting rootfs.
+recovery_boot_check
+if [ "$RECOVERY_TRIGGER" = "update-request" ]; then
+    if ! recovery_auto_update; then
+        RECOVERY_TRIGGER="update failed"
+    else
+        RECOVERY_TRIGGER=""
+    fi
+fi
+if [ -n "$RECOVERY_TRIGGER" ]; then
+    recovery_enter "$RECOVERY_TRIGGER"
+    RECOVERY_TRIGGER=""
+fi
+
+# 关键挂载失败不在 initramfs 里直接落 shell，而是进入 Recovery。
+# Critical mount failures enter Recovery instead of dropping to a rescue shell.
+while :; do
+    if mount_rootfs_once; then
+        break
+    fi
+    # 先卸载本次尝试留下的半挂载，避免 Recovery 操作活动 overlay 时冲突。
+    # Unmount partial mounts before Recovery edits the active overlay.
+    mount_rootfs_cleanup
+    msg "FATAL: $BOOT_ERROR"
+    tick "boot failure: $BOOT_ERROR"
+    recovery_enter "mount failed: $BOOT_ERROR"
+done
+
+# Never let systemd-firstboot take over the console. The image build used to
+# delete /etc/machine-id, which made firstboot prompt on tty1 and block
+# multi-user.target (and therefore sshd/serial-getty).
+mkdir -p /sysroot/etc/systemd/system
+MID=""
+[ -s /sysroot/etc/machine-id ] && MID="$(cat /sysroot/etc/machine-id 2>/dev/null || true)"
+if [ -z "$MID" ] || [ "$MID" = "uninitialized" ]; then
+    tr -d '-' < /proc/sys/kernel/random/uuid > /sysroot/etc/machine-id
+    chmod 0444 /sysroot/etc/machine-id
+fi
+if [ ! -s /sysroot/etc/hostname ]; then
+    echo "$BOARD_HOSTNAME" > /sysroot/etc/hostname
+fi
+[ -e /sysroot/etc/localtime ] || \
+    ln -sf /usr/share/zoneinfo/UTC /sysroot/etc/localtime
+ln -sf /dev/null /sysroot/etc/systemd/system/systemd-firstboot.service
+
+# Keep simpledrm/fbcon alive for console debugging. These are only module
+# autoload blacklists: an explicit modprobe before starting SDDM still works.
+mkdir -p /sysroot/etc/modprobe.d
+cat > /sysroot/etc/modprobe.d/armdeck-drm.conf <<'EOF'
+blacklist mediatek_drm
+blacklist panfrost
+EOF
+
+if grep -q 'initdebug' /proc/cmdline; then
+    if grep -q 'debugdump' /proc/cmdline; then
+        msg "initdebug: root mounted; dumping logs to ESP"
+        ESPDEV="$(find_part ARMDECK_ESP || true)"
+        if [ -n "$ESPDEV" ]; then
+            mkdir -p /mnt/esp
+            if mount -t vfat "$ESPDEV" /mnt/esp 2>/dev/null; then
+                mkdir -p /mnt/esp/ARMDECK
+                {
+                    echo "=== date ==="
+                    date
+                    echo "=== model ==="
+                    tr -d '\0' < /sys/firmware/devicetree/base/model 2>/dev/null; echo
+                    echo "=== cmdline ==="
+                    cat /proc/cmdline
+                    echo "=== rot ==="
+                    cat /sysroot/etc/xdg/weston/weston.ini 2>&1
+                    echo "=== taiji session.log (@home) ==="
+                    mkdir -p /mnt/home
+                    if mount -t btrfs -o subvol=@home,noatime "$DATADEV" /mnt/home 2>/dev/null; then
+                        ls -la /mnt/home/armdeck/.cache/taiji 2>&1
+                        cat /mnt/home/armdeck/.cache/taiji/session.log 2>&1
+                        echo "=== taiji hotkeyd.log ==="
+                        cat /mnt/home/armdeck/.cache/taiji/hotkeyd.log 2>&1
+                        echo "=== taiji osd.log ==="
+                        cat /mnt/home/armdeck/.cache/taiji/osd.log 2>&1
+                        umount /mnt/home 2>/dev/null || true
+                    else
+                        echo "cannot mount @home from $DATADEV"
+                    fi
+                    echo "=== sddm journal ==="
+                    journalctl -D /sysroot/var/log/journal -b --no-pager 2>&1 | grep -iE "sddm|sway|weston|taiji|drm|egl|gpu|error|fail" | tail -300
+                    echo "=== journal last ==="
+                    journalctl -D /sysroot/var/log/journal -b --no-pager 2>&1 | tail -200
+                } > "/mnt/esp/ARMDECK/DEBUG.log" 2>&1
+                sync
+                umount /mnt/esp 2>/dev/null || true
+                msg "initdebug: logs written to ESP/ARMDECK/DEBUG.log"
+            else
+                msg "initdebug: cannot mount ESP for debugdump"
+            fi
+        else
+            msg "initdebug: ESP partition not found"
+        fi
+        (
+            i=0
+            while [ $i -lt 600 ]; do
+                if [ -e /dev/ttyGS0 ]; then
+                    $BB sh -i </dev/ttyGS0 >/dev/ttyGS0 2>&1
+                    break
+                fi
+                sleep 0.1
+                i=$((i+1))
+            done
+        ) &
+        while true; do sleep 5; done
+    fi
+    msg "initdebug: root mounted; dropping to shell"
+    exec $BB sh -i </dev/ttyGS0 >/dev/ttyGS0 2>&1
+fi
+
+# BusyBox switch_root on this kernel leaves the target /dev empty, so bind the
+# initramfs mounts into the target and hand off with chroot_exec, which does a
+# switch_root (MS_MOVE + chroot) instead of a bare chroot. A bare chroot makes
+# the kernel's current_chrooted() true for the whole system, which disables
+# user namespaces (upower PrivateUsers, Flatpak/bwrap, pressure-vessel).
+for d in dev proc sys run; do
+    mkdir -p "/sysroot/$d"
+    mount --bind "/$d" "/sysroot/$d" 2>/dev/null || true
+done
+
+# Regulatory domain: default world ("00"). Put a two-letter code (e.g. CN)
+# in /etc/wireless-regdom to override. The initramfs has no iw binary, so a
+# one-shot service applies it from the rootfs before NetworkManager starts.
+if [ ! -s /sysroot/etc/wireless-regdom ]; then
+    echo 00 > /sysroot/etc/wireless-regdom
+fi
+cat > /sysroot/etc/systemd/system/wifi-regdom.service <<"EOF"
+[Unit]
+Description=Apply wireless regulatory domain
+After=local-fs.target
+Before=NetworkManager.service wpa_supplicant.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=-/bin/sh -c 'r=$(cat /etc/wireless-regdom 2>/dev/null); [ -n "$r" ] || r=00; /usr/bin/iw reg set "$r"'
+
+[Install]
+WantedBy=multi-user.target
+EOF
+mkdir -p /sysroot/etc/systemd/system/multi-user.target.wants
+[ -e /sysroot/etc/systemd/system/multi-user.target.wants/wifi-regdom.service ] || \
+    ln -sf /etc/systemd/system/wifi-regdom.service \
+        /sysroot/etc/systemd/system/multi-user.target.wants/wifi-regdom.service
+# 启动画面期间控制台绑在 dummy console 上；桌面（SDDM）起来之后再把
+# fbcon 绑回来，这样运行时切到 VT 仍然能看到内核日志，但启动阶段屏幕
+# 只有开机画面。
+cat > /sysroot/etc/systemd/system/restore-fbcon.service <<"EOF"
+[Unit]
+Description=Restore framebuffer console after boot splash
+After=sddm.service
+Wants=sddm.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=-/bin/sh -c 'echo 1 > /sys/class/vtconsole/vtcon1/bind'
+
+[Install]
+WantedBy=graphical.target
+EOF
+mkdir -p /sysroot/etc/systemd/system/graphical.target.wants
+[ -e /sysroot/etc/systemd/system/graphical.target.wants/restore-fbcon.service ] || \
+    ln -sf /etc/systemd/system/restore-fbcon.service \
+        /sysroot/etc/systemd/system/graphical.target.wants/restore-fbcon.service
+
+# Console + graphical desktop. SDDM autologins the "konkr" user into Plasma
+# Wayland; its ExecStartPre explicitly loads mediatek_drm/panfrost, so the
+# modprobe blacklist only prevents early autoload and does not block SDDM.
+mkdir -p /sysroot/etc/systemd/system/multi-user.target.wants
+ln -sf /usr/lib/systemd/system/serial-getty@.service \
+    /sysroot/etc/systemd/system/multi-user.target.wants/serial-getty@ttyGS0.service
+# sshd 保留安装但默认不启用（调试通道走 adb）；需要时手动 systemctl enable --now sshd
+ln -sf /usr/lib/systemd/system/sddm.service \
+    /sysroot/etc/systemd/system/display-manager.service
+ln -sf /usr/lib/systemd/system/graphical.target \
+    /sysroot/etc/systemd/system/default.target
+mkdir -p /sysroot/etc/systemd/system.conf.d
+# LogTarget must NOT be console: without a USB host attached, writing to the
+# ACM console (ttyGS0) can block PID1 inside write(), which stalls the whole
+# job queue (first boot could sit at "Steam client ready" for minutes until
+# the cable was plugged in).  journal/kmsg never blocks that way.
+cat > /sysroot/etc/systemd/system.conf.d/10-armdeck-log.conf <<'EOF'
+[Manager]
+LogTarget=journal
+LogLevel=info
+EOF
+# 统一镜像 / 旧 overlay 迁移：平台专属逻辑已合并进平台感知的服务/脚本
+# （QCOM ADSP 音频加载在 armdeck-audio-setup.service，MTK GPU 在
+# armdeck-gpu.service 调 armdeck-gpu-setup --early）。这里无条件清理
+# 旧版本留下的文件与 drop-in，避免旧 overlay 继续拖慢 MTK/QCOM 启动：
+#   - armdeck-qcom-audio.service（MTK 上白等 20s，且已合并）
+#   - modules-load.d/armdeck-gpu.conf（MTK 专用，QCOM 不能加载 panfrost）
+#   - inputplumber 旧 After=armdeck-ssc / INPUTPLUMBER_FASTRPC drop-in
+rm -f /sysroot/etc/systemd/system/armdeck-qcom-audio.service \
+      /sysroot/etc/systemd/system/multi-user.target.wants/armdeck-qcom-audio.service \
+      /sysroot/etc/modules-load.d/armdeck-gpu.conf
+ipconf=/sysroot/etc/systemd/system/inputplumber.service.d/50-armdeck.conf
+if [ -f "$ipconf" ] && grep -qE 'After=armdeck-ssc|INPUTPLUMBER_FASTRPC' "$ipconf"; then
+    mkdir -p /sysroot/etc/systemd/system/inputplumber.service.d
+    cat > "$ipconf" <<'EOF'
+[Service]
+# 休眠时保留虚拟手柄，避免 Steam 唤醒后误判手柄断开。
+Environment=SUSPEND_TARGET_DEVICES_ON_SLEEP=0
+EOF
+fi
+
+# MTK: 保持控制台安静，避免 switch_root 后内核日志重新盖住 splash。
+if [ "$BOARD_PLATFORM" = mtk ]; then
+    mkdir -p /sysroot/etc/sysctl.d
+    printf 'kernel.printk = 1 4 1 7\n' > /sysroot/etc/sysctl.d/10-armdeck-quiet.conf
+fi
+
+tick "rootfs ready, starting WiFi/BT bring-up"
+stage "[ OK ] root filesystem"
+
+if [ "$BOARD_PLATFORM" = qcom ]; then
+    stage "Loading QCOM drivers"
+    if qcom_bringup; then
+        stage "[ OK ] Wi-Fi / BT / Display"
+    else
+        msg "QCOM bring-up failed (continuing boot)"
+        stage "[ !! ] QCOM drivers"
+    fi
+    tick "qcom bring-up finished"
+else
+    # MTK：先把 DRM 起在后台。panel/背光要等 mediatek-drm 绑定才会点亮，
+    # 提前加载可以让 Wi-Fi/BT 的进度在 panel 点亮时仍然可见；两者并行，
+    # 总启动时间不会变长。
+    stage "Loading display driver"
+    drm_bringup >/tmp/drm-boot.log 2>&1 &
+    DRM_BOOT_PID=$!
+
+    msg "starting WiFi bring-up"
+    if wifi_bringup; then
+        stage "[ OK ] Wi-Fi"
+    else
+        msg "WiFi bring-up failed (continuing boot)"
+        stage "[ !! ] Wi-Fi"
+    fi
+    tick "wifi bring-up finished"
+
+    msg "starting BT bring-up"
+    if bt_bringup; then
+        stage "[ OK ] Bluetooth"
+    else
+        msg "BT bring-up failed (continuing boot)"
+        stage "[ !! ] Bluetooth"
+    fi
+    tick "bt bring-up finished"
+
+    if wait "$DRM_BOOT_PID"; then
+        stage "[ OK ] Display"
+    else
+        msg "DRM bring-up failed (continuing boot)"
+        stage "[ !! ] Display"
+    fi
+    tick "drm bring-up finished fb=$([ -e /dev/fb0 ] && echo yes || echo no)"
+
+    # panel 已点亮，现在才解绑 fbcon 并一次性画出最近几步 stage。
+    mtk_splash_activate
+fi
+
+# 内核的 fbcon DEFERRED_TAKEOVER 要等用户态第一次 open fbdev 才接管控制台。
+# 这里主动打开一次，画面不用一直停在 LK 的 logo/旧帧。
+if [ -e /dev/fb0 ] && [ "$SPLASH_DEFER" != 1 ]; then
+    dd if=/dev/fb0 of=/dev/null bs=64 count=1 2>/dev/null || true
+    tick "fb0 opened (fbcon takeover)"
+fi
+
+stage "[ OK ] Switch root"
+recovery_umount_esp || true
+# 恢复上次保存的 root RW/RO 模式；/home 与 /var 是独立挂载保持 rw。
+# Restore saved root RW/RO mode; /home and /var stay rw.
+if [ "$SYSTEM_MODE" = "ro" ]; then
+    sync
+    if /bin/armdeck-update helper btrfs-subvol-set-ro \
+            "/mnt/datatop/$OVERLAY_SUBVOL" 1 2>/dev/null; then
+        msg "root overlay subvolume set read-only ($OVERLAY_SUBVOL)"
+        tick "root overlay set ro ($OVERLAY_SUBVOL)"
+    else
+        msg "warning: set overlay subvolume ro failed; continuing rw"
+        tick "root overlay set ro failed"
+    fi
+else
+    # 确保 rw 模式不会因上次异常留下 ro 属性而不可写。
+    /bin/armdeck-update helper btrfs-subvol-set-ro \
+        "/mnt/datatop/$OVERLAY_SUBVOL" 0 2>/dev/null || true
+fi
+stage "[ OK ] Starting desktop"
+redraw
+# 收掉按键监听，避免切到 systemd 后还占着输入设备。
+[ -n "$SPLASHKEY_PID" ] && kill "$SPLASHKEY_PID" 2>/dev/null || true
+tick "exec systemd as PID 1 via chroot_exec"
+msg "exec systemd as PID 1 via chroot_exec"
+exec /bin/chroot_exec /sysroot /sbin/init

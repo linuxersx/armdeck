@@ -1,0 +1,251 @@
+#!/bin/sh
+# 首启初始化 p2（ARMDECK btrfs）：扩到卡尾 → 建 @home/@var/@overlayA/B → 播种 home。
+# p2 是唯一的数据+系统分区，也是最后一个分区。
+#
+# 分区扩容失败时不能写 marker：下次启动必须继续重试（之前无条件写 marker，
+# 再叠加 sfdisk 错误被 2>/dev/null 吞掉，导致分区永远停在镜像初始大小）。
+set -u
+
+MARKER=/var/lib/armdeck/data-init.done
+LOG=/run/armdeck-data-init.log
+
+log() {
+    echo "[armdeck-data-init] $*"
+    echo "[armdeck-data-init] $*" >> "$LOG" 2>/dev/null || true
+    echo "[armdeck-data-init] $*" > /dev/kmsg 2>/dev/null || true
+}
+
+mkdir -p "${MARKER%/*}" 2>/dev/null || true
+mkdir -p "${LOG%/*}" 2>/dev/null || true
+: > "$LOG" 2>/dev/null || true
+
+[ -e "$MARKER" ] && exit 0
+
+# 开机画面上的提示一律用英文：splashdraw 的 8x16 点阵字体只有 ASCII。
+# 旋转优先复用 initramfs 的决定（/run 会 bind 进 rootfs）；没有时按
+# fbcon + framebuffer 方向兜底，KPA 这类 fbcon rotate=0 但面板竖屏的
+# 机器也能保持横屏。
+splash_rotate=0
+if [ -r /run/armdeck-splash-rotate ]; then
+    r=$(cat /run/armdeck-splash-rotate 2>/dev/null || true)
+    case "$r" in
+        0|1|2|3) splash_rotate=$r ;;
+    esac
+else
+    r=$(cat /sys/class/graphics/fbcon/rotate 2>/dev/null || true)
+    case "$r" in
+        1|2|3) splash_rotate=$r ;;
+        *)
+            sz=$(cat /sys/class/graphics/fb0/virtual_size 2>/dev/null || true)
+            w=${sz%,*}
+            h=${sz#*,}
+            if [ -n "$w" ] && [ -n "$h" ] && [ "$h" -gt "$w" ] 2>/dev/null; then
+                splash_rotate=1
+            fi
+            ;;
+    esac
+fi
+
+say() {
+    if [ ! -e /dev/fb0 ] || [ ! -x /usr/bin/splashdraw ]; then
+        log "splash: $*"
+        return 0
+    fi
+    if ! SPLASH_DIR=/usr/share/armdeck/splash /usr/bin/splashdraw \
+        --rotate "$splash_rotate" --line "$*" >> "$LOG" 2>&1; then
+        log "splashdraw failed: $*"
+    fi
+}
+
+# 512 字节扇区数 -> GiB（用于开机提示里的容量）
+size_gib() { echo $(( $1 / 2097152 )); }
+
+# 优先用 /home 的实际挂载设备，避免 SD 与内置存储同名 label 串盘。
+# Prefer the backing device of /home to avoid SD/internal label mixups.
+dev="$(findmnt -no SOURCE /home 2>/dev/null | head -n 1 || true)"
+dev="${dev%%[*}"
+case "$dev" in
+    /dev/*) ;;
+    *) dev="" ;;
+esac
+[ -n "$dev" ] || dev="$(blkid -L ARMDECK_DATA 2>/dev/null || true)"
+[ -n "$dev" ] || dev="$(findfs PARTLABEL=ARMDECK 2>/dev/null || true)"
+[ -n "$dev" ] && [ -b "$dev" ] || { log "no data partition ($dev)"; exit 0; }
+
+name="${dev##*/}"
+sysdir="/sys/class/block/$name"
+disk="$(lsblk -no PKNAME "$dev" 2>/dev/null | head -1)"
+diskdev=""
+[ -n "$disk" ] && diskdev="/dev/${disk##*/}"
+pnum="$(cat "$sysdir/partition" 2>/dev/null || echo 2)"
+start="$(cat "$sysdir/start" 2>/dev/null || echo 0)"
+psize="$(cat "$sysdir/size" 2>/dev/null || echo 0)"
+dsize="$(cat "/sys/class/block/${disk:-none}/size" 2>/dev/null || echo 0)"
+
+resize_ok=0
+need_grow=0
+
+# 1) 扩到卡尾（p2 必须是最后一个分区）
+if [ -n "$disk" ] && [ "$dsize" -gt 0 ] 2>/dev/null; then
+    last=0
+    for f in /sys/class/block/"$disk"/*/partition; do
+        [ -e "$f" ] || continue
+        n="$(cat "$f" 2>/dev/null || echo 0)"
+        [ "$n" -gt "$last" ] 2>/dev/null && last="$n"
+    done
+    if [ "$pnum" = "$last" ]; then
+        gap=$((dsize - start - psize))
+        if [ "$gap" -gt 8192 ] 2>/dev/null; then
+            need_grow=1
+        else
+            # 已经没有 gap：无需扩容，视为成功
+            resize_ok=1
+            log "no grow needed ($name already reaches end of $disk)"
+        fi
+    else
+        log "$name is p$pnum, not the last partition (p$last); skip grow"
+    fi
+else
+    log "cannot determine parent disk/size for $dev; skip grow"
+fi
+
+if [ "$need_grow" = 1 ]; then
+    say "Expanding data partition..."
+    log "growing $disk partition $pnum by $((dsize - start - psize)) sectors"
+
+    # 镜像按小卡写入后，GPT 备份头还在旧卡尾；先把它移到磁盘末尾。
+    # 有 sgdisk 用 sgdisk -e；没有就沿用 parted 的修复（失败都只记录）。
+    if command -v sgdisk >/dev/null 2>&1; then
+        if ! out="$(sgdisk -e "$diskdev" 2>&1)"; then
+            log "sgdisk -e failed (ignored): $out"
+        fi
+    elif command -v parted >/dev/null 2>&1; then
+        if ! out="$(parted -s -f "$diskdev" print 2>&1)"; then
+            log "parted GPT fix failed (ignored): $out"
+        fi
+    fi
+
+    psize_before="$psize"
+    attempt=1
+    while [ "$attempt" -le 3 ]; do
+        log "sfdisk grow attempt $attempt/3 (want $((dsize - start)) sectors)"
+        rc=0
+        out="$(printf ', +\n' | sfdisk --no-reread --force -N "$pnum" "$diskdev" 2>&1)" || rc=$?
+        if [ "$rc" -ne 0 ]; then
+            log "sfdisk failed (attempt $attempt/3, rc=$rc): $out"
+        fi
+        # 不论 sfdisk 返回什么，都让内核重读这一分区并校验大小
+        if ! out2="$(partx -u "$diskdev" 2>&1)"; then
+            log "partx -u failed: $out2"
+        fi
+        # 等内核/udev 更新 sysfs 后确认分区确实变大
+        sleep 1
+        newsize="$(cat "$sysdir/size" 2>/dev/null || echo 0)"
+        if [ "${newsize:-0}" -gt "$psize_before" ] 2>/dev/null; then
+            psize="$newsize"
+            resize_ok=1
+            log "partition $name grew to $psize sectors ($(size_gib "$psize")G)"
+            break
+        fi
+        if [ "$rc" -eq 0 ]; then
+            log "sfdisk reported success but $name size is still ${newsize:-0} sectors"
+        fi
+        attempt=$((attempt + 1))
+        sleep 1
+    done
+
+    if [ "$resize_ok" = 1 ]; then
+        say "Data partition expanded: $(size_gib "$psize")G"
+    else
+        say "Resize failed - will retry next boot"
+    fi
+elif [ "$resize_ok" = 1 ]; then
+    say "Data partition already at full size: $(size_gib "$psize")G"
+fi
+
+# 2) 新镜像的 p2 已经是 btrfs；文件系统异常时拒绝格式化，保留数据并下次重试。
+init_ok=0
+fstype="$(blkid -s TYPE -o value "$dev" 2>/dev/null || true)"
+if [ "$fstype" != "btrfs" ]; then
+    log "refusing to format $dev: expected btrfs, got ${fstype:-none}"
+fi
+
+# 3) 子卷 + 播种（无论扩容成功与否都继续，保证系统还能启动）
+seed_ok=1
+if [ "$resize_ok" != 1 ]; then
+    seed_ok=0
+fi
+if [ "$fstype" = "btrfs" ]; then
+    mkdir -p /run/armdeck-data
+    if ! out="$(mount -o subvolid=5 "$dev" /run/armdeck-data 2>&1)"; then
+        log "mount $dev failed: $out"
+        seed_ok=0
+    else
+        # 分区已扩过：把 btrfs 也扩到分区大小（在线 resize）
+        if ! out="$(btrfs filesystem resize max /run/armdeck-data 2>&1)"; then
+            log "btrfs resize failed: $out"
+            seed_ok=0
+        fi
+
+        # 镜像里已预建 @home/@var/@overlayA/@overlayB 子卷；按目录是否为空
+        # 决定是否播种，确保首启从 rootfs 的 home-seed 播种。
+        make_subvol() {
+            local dir="$1"
+            [ -d "$dir" ] && return 0
+            if command -v btrfs >/dev/null 2>&1; then
+                out="$(btrfs subvolume create "$dir" 2>&1)" || { log "create $dir failed: $out"; return 1; }
+            elif [ -x /usr/bin/armdeck-update ]; then
+                out="$(/usr/bin/armdeck-update helper btrfs-create-subvol "$dir" 2>&1)" || { log "create $dir failed: $out"; return 1; }
+            else
+                mkdir -p "$dir" 2>/dev/null || return 1
+            fi
+            return 0
+        }
+        if [ ! -d /run/armdeck-data/@home ]; then
+            log "creating @home subvolume"
+            make_subvol /run/armdeck-data/@home
+        fi
+        make_subvol /run/armdeck-data/@overlayA
+        make_subvol /run/armdeck-data/@overlayB
+        make_subvol /run/armdeck-data/@var
+        btrfs property set /run/armdeck-data/@home compression zstd 2>/dev/null || true
+        btrfs property set /run/armdeck-data/@var compression zstd 2>/dev/null || true
+        chattr +C /run/armdeck-data/@overlayA 2>/dev/null || true
+        chattr +C /run/armdeck-data/@overlayB 2>/dev/null || true
+        if [ "$seed_ok" = 1 ] && [ -d /run/armdeck-data/@home ] && \
+           [ -d /usr/share/armdeck/home-seed ] && \
+           [ -z "$(ls -A /run/armdeck-data/@home 2>/dev/null)" ]; then
+            log "seeding home from /usr/share/armdeck/home-seed"
+            if ! cp -a /usr/share/armdeck/home-seed/. /run/armdeck-data/@home/ 2>>"$LOG"; then
+                log "warning: home seed copy failed; cleaning @home for next-boot retry"
+                btrfs subvolume delete /run/armdeck-data/@home >/dev/null 2>&1 || true
+                btrfs subvolume create /run/armdeck-data/@home >/dev/null 2>&1 || true
+                btrfs property set /run/armdeck-data/@home compression zstd >/dev/null 2>&1 || true
+                seed_ok=0
+            fi
+        fi
+
+        if [ -d /run/armdeck-data/@home ] && \
+           [ -d /run/armdeck-data/@overlayA ] && [ -d /run/armdeck-data/@overlayB ] && \
+           [ -d /run/armdeck-data/@var ]; then
+            init_ok=1
+        else
+            log "subvolumes missing after init"
+        fi
+        umount /run/armdeck-data 2>/dev/null || true
+    fi
+else
+    log "skip btrfs init: $dev is not usable as btrfs"
+fi
+
+# 只有扩容成功（或本来就无需扩容）且子卷就绪才写 marker；
+# 失败时留着 marker 空位，让下次启动继续重试。
+if [ "$resize_ok" = 1 ] && [ "$init_ok" = 1 ] && [ "$seed_ok" = 1 ]; then
+    : > "$MARKER"
+    log "done: $(df -h /home 2>/dev/null | tail -1)"
+else
+    log "data-init incomplete (resize_ok=$resize_ok init_ok=$init_ok seed_ok=$seed_ok); will retry on next boot"
+fi
+
+# 不返回失败：本服务被 local-fs 依赖，退出码非 0 会拖累启动。
+exit 0

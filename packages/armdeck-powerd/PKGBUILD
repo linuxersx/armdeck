@@ -1,0 +1,50 @@
+pkgname=armdeck-powerd
+pkgver=0.1.18
+pkgrel=1
+pkgdesc="ArmDeck 系统级电源与休眠策略"
+arch=('aarch64')
+license=('GPL-2.0-only')
+depends=('glibc' 'glib2')
+makedepends=('gcc')
+install=armdeck-powerd.install
+source=('armdeck-powerd.c' 'armdeck-powerd.service' '90-armdeck-suspend.conf'
+        'powerd.conf' 'armdeck-powerd.tmpfiles' 'sleep-quirks.conf'
+        'armdeck-powermgr.c' 'armdeck-powermgr.service'
+        'armdeck-powermgr-session.service'
+        'org.armdeck.Power1.conf' 'org.armdeck.Power1.service')
+sha256sums=('SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP')
+
+build() {
+    gcc -O2 -Wall -Wextra -pthread \
+        $(pkg-config --cflags gio-2.0 gio-unix-2.0 glib-2.0) \
+        -o armdeck-powerd armdeck-powerd.c \
+        $(pkg-config --libs gio-2.0 gio-unix-2.0 glib-2.0)
+    gcc -O2 -w $(pkg-config --cflags gio-2.0 gio-unix-2.0 glib-2.0) \
+        -o armdeck-powermgr armdeck-powermgr.c \
+        $(pkg-config --libs gio-2.0 gio-unix-2.0 glib-2.0)
+}
+
+package() {
+    install -Dm755 "$srcdir/armdeck-powerd" "$pkgdir/usr/libexec/armdeck-powerd"
+    install -d "$pkgdir/usr/bin"
+    ln -sfn /usr/libexec/armdeck-powerd "$pkgdir/usr/bin/armdeck-powerd"
+    install -Dm644 "$srcdir/armdeck-powerd.service" \
+        "$pkgdir/usr/lib/systemd/system/armdeck-powerd.service"
+    install -Dm644 "$srcdir/90-armdeck-suspend.conf" \
+        "$pkgdir/etc/systemd/system/systemd-suspend.service.d/90-armdeck-suspend.conf"
+    install -Dm644 "$srcdir/powerd.conf" "$pkgdir/etc/armdeck/powerd.conf"
+    install -Dm644 "$srcdir/sleep-quirks.conf" \
+        "$pkgdir/usr/share/armdeck/sleep-quirks.conf"
+    install -Dm644 "$srcdir/armdeck-powerd.tmpfiles" \
+        "$pkgdir/etc/tmpfiles.d/armdeck-powerd.conf"
+    install -Dm755 "$srcdir/armdeck-powermgr" \
+        "$pkgdir/usr/libexec/armdeck-powermgr"
+    install -Dm644 "$srcdir/armdeck-powermgr.service" \
+        "$pkgdir/usr/lib/systemd/system/armdeck-powermgr.service"
+    install -Dm644 "$srcdir/armdeck-powermgr-session.service" \
+        "$pkgdir/usr/lib/systemd/user/armdeck-powermgr.service"
+    install -Dm644 "$srcdir/org.armdeck.Power1.conf" \
+        "$pkgdir/usr/share/dbus-1/system.d/org.armdeck.Power1.conf"
+    install -Dm644 "$srcdir/org.armdeck.Power1.service" \
+        "$pkgdir/usr/share/dbus-1/system-services/org.armdeck.Power1.service"
+}

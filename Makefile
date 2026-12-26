@@ -1,0 +1,102 @@
+# ArmDeck 顶层构建入口
+REPO := $(patsubst %/,%,$(dir $(abspath $(lastword $(MAKEFILE_LIST)))))
+DIST := distributions/armdeck
+KERNEL_TREE ?= linux-mtk-qcom
+CTR_KERNEL ?= kernel-builder-mtkqcom
+CTR_UNIFIED ?= armdeck-unified-builder
+ASSETS ?= $(REPO)/packages/linux/out/unified-assets
+# 两分区整卡镜像：p1 ESP + p2 btrfs(ARMDECK，含 rootfs A/B + @home/@var/@overlayA/B)。
+# 首启由 armdeck-data-init 把 p2 btrfs 扩到卡尾并播种 @home。
+IMG_SIZE ?= 7850000384
+DATA_SIZE ?= 6500000000
+
+.PHONY: all packages packages-extra taiji-packages lk abl kernel modules dtbs initramfs rootfs image unified sdcard clean
+
+all: packages
+
+# 遍历 packages/*/：有 build.sh 就执行（新增/删除包只需增删目录）
+packages:
+	@set -e; for d in packages/*/; do \
+		if [ -x "$$d/build.sh" ]; then \
+			echo "==> $${d%/}"; \
+			( cd "$$d" && ./build.sh ); \
+		fi; \
+	done
+
+# 同 packages，但跳过 linux（内核由 kernel 目标单独构建，避免重复）
+packages-extra:
+	@set -e; for d in packages/*/; do \
+		[ "$${d%/}" = "packages/linux" ] && continue; \
+		if [ -x "$$d/build.sh" ]; then \
+			echo "==> $${d%/}"; \
+			( cd "$$d" && ./build.sh ); \
+		fi; \
+	done
+
+lk:
+	cd $(REPO)/LK && ./build.sh out/lk_build.img
+
+abl:
+	for s in sm8750 sm8650 sm8550; do \
+		( cd $(REPO)/abl && ./build_and_sign.sh $$s ) || exit 1; \
+	done
+
+kernel:
+	cd $(REPO)/packages/linux && KERNEL_TREE=$(KERNEL_TREE) KERNEL_BUILDER=$(CTR_KERNEL) ./build.sh image
+	cd $(REPO)/packages/linux && KERNEL_TREE=$(KERNEL_TREE) KERNEL_BUILDER=$(CTR_KERNEL) ./build.sh modules
+	cd $(REPO)/packages/linux && KERNEL_TREE=$(KERNEL_TREE) KERNEL_BUILDER=$(CTR_KERNEL) ./build.sh modules-install
+
+modules:
+	cd $(REPO)/packages/linux && KERNEL_TREE=$(KERNEL_TREE) KERNEL_BUILDER=$(CTR_KERNEL) ./build.sh modules
+	cd $(REPO)/packages/linux && KERNEL_TREE=$(KERNEL_TREE) KERNEL_BUILDER=$(CTR_KERNEL) ./build.sh modules-install
+
+dtbs:
+	cd $(REPO)/packages/linux && KERNEL_TREE=$(KERNEL_TREE) KERNEL_BUILDER=$(CTR_KERNEL) ./build.sh dtbs
+	cd $(REPO) && KERNEL_TREE=$(KERNEL_TREE) ./scripts/build-dtbs-img.sh
+
+ensure-unified:
+	cd $(REPO) && CTR=$(CTR_UNIFIED) KERNEL_TREE=$(KERNEL_TREE) ./scripts/ensure-unified-builder.sh
+
+initramfs: ensure-unified
+	cd $(REPO) && CTR=$(CTR_UNIFIED) KERNEL_TREE=$(KERNEL_TREE) ./scripts/make-initramfs-unified.sh
+
+# 把 novaretro-lvgl 最新编译的太极包同步进 packages/*（版本不倒退）
+taiji-packages:
+	cd $(REPO) && NOVARETRO_DIR="$${NOVARETRO_DIR:-}" bash ./scripts/sync-taiji-packages.sh
+
+rootfs: ensure-unified taiji-packages
+	docker exec $(CTR_UNIFIED) bash -lc 'ROOT_DIR=/work KERNEL_SRC=/kernel SKIP_ROOTFS_IMG=1 bash /work/distributions/armdeck/build-rootfs.sh'
+
+# 整卡镜像（新两分区布局）：p1 ESP(FAT32, GPT 名 ESP) + p2 btrfs(ARMDECK,
+# 含 @home/@var/@overlayA/B 与 system/ARMDECKSYS.A)。
+image: ensure-unified
+	@docker exec $(CTR_UNIFIED) bash -lc 'test -d /tmp/armdeck-rootfs' \
+		|| { echo "missing /tmp/armdeck-rootfs: 先运行 make rootfs" >&2; exit 1; }
+	docker exec $(CTR_UNIFIED) bash -lc 'ROOTFS_DIR=/tmp/armdeck-rootfs DATA_SIZE=$(DATA_SIZE) bash /work/scripts/make-sys-and-p3.sh'
+	@if [ "$(CLEAN_ROOTFS)" = "1" ]; then \
+		echo ">> CLEAN_ROOTFS=1: removing /tmp/armdeck-rootfs"; \
+		docker exec $(CTR_UNIFIED) bash -lc 'rm -rf /tmp/armdeck-rootfs /tmp/armdeck-data-seed'; \
+	fi
+	rm -f $(REPO)/out/.tmp/ARMDECKSYS
+	# 流式拼接：容器把整卡镜像字节流写到 stdout，直接管道给宿主机文件 + zstd，
+	# 不在容器里生成 7.85G 的未压缩镜像（否则 Docker.raw 会把宿主盘吃满）。
+	mkdir -p $(REPO)/out/armdeck
+	docker exec $(CTR_UNIFIED) bash -lc 'ASSETS_DIR=/out/unified-assets IMG_SIZE=$(IMG_SIZE) STREAM=1 DATA_IMG=/work/out/.tmp/ARMDECK_DATA.img bash /work/scripts/make-sd-image-squashfs.sh' > $(REPO)/out/armdeck/armdeck-sd.img.zst \
+		|| { rm -f $(REPO)/out/armdeck/armdeck-sd.img.zst; exit 1; }
+	cd $(REPO)/out/armdeck && shasum -a 256 armdeck-sd.img.zst > armdeck-sd.img.zst.sha256
+	# 中间件已经写入镜像，删掉释放空间（下次可重建）。
+	rm -f $(REPO)/out/.tmp/ARMDECK_DATA.img
+	rm -rf $(REPO)/out/.tmp/p2mnt
+
+# 一站式：包产物 + 统一内核 + dtbs + initramfs + rootfs + 两分区 SD 镜像
+unified: packages-extra kernel dtbs initramfs rootfs image
+
+# 这些步骤有严格顺序（rootfs 必须在 image 之前完成），不要用 -j 并行。
+.NOTPARALLEL: unified
+
+sdcard:
+	@test -n "$(DEV)" || { echo "用法: make sdcard DEV=/dev/disk4"; exit 1; }
+	cd $(REPO) && bash scripts/write-sd-card.sh $(DEV)
+
+clean:
+	rm -f $(REPO)/out/*.zst

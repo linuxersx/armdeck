@@ -1,0 +1,6 @@
+# Nintendo Switch Pro Controller (IMU) 是 hid-nintendo 从虚拟 Switch Pro
+# HID 设备拆出的独立 evdev 节点（只有 ABS 加速度/陀螺仪，不是手柄）。
+# RetroArch 等 udev joypad 枚举会误把它当第二个控制器并占掉 controller 1；
+# 这里只隐藏该 evdev 节点，不碰同一 HID 设备的 hidraw0，Steam 的 Switch Pro
+# 陀螺仪仍通过 hidraw 0x30 报文工作。
+SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="Nintendo Switch Pro Controller (IMU)", MODE="000", OWNER="root", GROUP="root", TAG-="uaccess", ENV{ID_INPUT}="", ENV{ID_INPUT_ACCELEROMETER}=""

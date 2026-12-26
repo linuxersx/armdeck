@@ -1,0 +1,212 @@
+# Clean Arch Linux ARM rootfs for Konkr (MT6785), Taiji desktop only.
+# No KDE Plasma. konsole is kept as the terminal.
+
+# Base tools / remote access
+sudo
+nano
+htop
+# parted: first-boot root partition growth (konkr-growroot)
+parted
+# gptfdisk: sgdisk -e relocates the GPT backup header before growing p3
+gptfdisk
+# dosfstools/exfatprogs: armdeck-install creates the internal ESP + ARMDECK
+dosfstools
+exfatprogs
+curl
+openssh
+networkmanager
+iw
+wpa_supplicant
+wireless-regdb
+
+# Display manager and Taiji sessions
+# taiji-bin 116 起用自带 wlroots 合成器（taiji-compositor），不再依赖 sway/weston；
+# SDDM 走 picker + autologin，不启动 greeter，因此也不需要 weston。
+sddm
+xorg-server
+xorg-xwayland
+wmctrl
+xorg-xset
+xorg-xsetroot
+xorg-xrandr
+
+# Taiji runtime dependencies (taiji-bin also declares these)
+sdl2-compat
+sdl2_image
+sdl2_ttf
+librsvg
+polkit
+power-profiles-daemon
+hicolor-icon-theme
+desktop-file-utils
+qt6-declarative
+qt6-imageformats
+qt6-wayland
+
+# taiji-bin / armdeck-osk 的显式运行时依赖
+# （pacman -U 会自动解析，但写进清单可保证 rootfs 可复现）
+wayland
+cairo
+pango
+fontconfig
+freetype2
+librime
+librime-data
+zlib
+xdg-utils
+shared-mime-info
+xdg-terminal-exec
+grim
+jq
+libx11
+libxext
+libpng
+glib2
+xorg-xwd
+xorg-xprop
+xorg-xrdb
+xdg-desktop-portal
+udisks2
+gvfs
+gvfs-smb
+7zip
+flatpak
+samba
+avahi
+papirus-icon-theme
+archlinux-appstream-data
+# Taiji 188 新依赖：SQLite 目录/状态、WebP 封面
+sqlite
+libwebp
+
+
+# SDDM Taiji theme is Qt5 QML
+qt5-declarative
+qt5-svg
+qt5-wayland
+
+# Terminal (KDE dependencies are pulled, Plasma is not)
+konsole
+
+# Web browser (system Chromium; desktop/Taiji)
+chromium
+# Steam's webhelper transport needs lsof to find the existing helper.
+lsof
+# First-boot unpack of the preinstalled Steam bundle.
+zstd
+# zram zstd swap
+zram-generator
+
+# Audio
+pipewire
+pipewire-pulse
+pipewire-alsa
+wireplumber
+alsa-utils
+
+# Fonts / GL
+# noto-fonts-cjk 提供简体/繁体/日/韩字形；RetroArch 自带字体缺简体常用字，
+# 由 retroarch/retroarch.cfg 里的 ozone_font / video_font_path 指向它。
+noto-fonts
+noto-fonts-cjk
+mesa
+# Adreno Vulkan (Turnip) for ARMSX2 / Citron / RPCS3
+vulkan-freedreno
+vulkan-mesa-implicit-layers
+vulkan-tools
+
+# Cemu (Wii U) runtime: GTK3 backend for file dialogs / UI
+gtk3
+
+# gamescope runtime (KMS/DRM backend needs XRes; missing it aborts the session)
+libxres
+# mangoapp runtime (Steam Deck performance overlay)
+glfw
+
+# RPCS3 runtime dependencies
+alsa-lib
+glew
+glu
+libevdev
+# InputPlumber (QCOM deck-uhid backend) runtime dependency.
+libiio
+libice
+libpulse
+libsm
+openal
+pugixml
+qt6-base
+qt6-multimedia
+qt6-svg
+sdl3
+opencv
+ffmpeg
+llvm
+# RPCS3 的传递依赖（显式列出，避免仓库解析变化）
+blas
+cblas
+lapack
+cdparanoia
+gst-plugins-base
+libdc1394
+llvm-lit
+perl
+protobuf
+verdict
+
+# Input debugging
+evtest
+
+# --- PPSSPP -----------------------------------------------------------------
+# 官方 ppsspp 包编译时没有启用 fontconfig，中文会显示方块。
+# packages/ppsspp/install.sh 会用本地重编的 PPSSPPSDL（带 fontconfig）覆盖它。
+ppsspp
+ppsspp-assets
+
+# --- RetroArch / libretro ---------------------------------------------------
+# pacman -Sy installs the current ALARM repository versions.
+retroarch
+retroarch-assets-ozone
+retroarch-assets-xmb
+retroarch-assets-glui
+
+libretro-beetle-pce
+libretro-beetle-pce-fast
+libretro-beetle-psx
+libretro-beetle-psx-hw
+libretro-beetle-supergrafx
+libretro-blastem
+libretro-bsnes
+libretro-bsnes-hd
+libretro-core-info
+libretro-desmume
+libretro-dolphin
+libretro-duckstation
+libretro-flycast
+libretro-gambatte
+libretro-genesis-plus-gx
+libretro-kronos
+libretro-mame
+libretro-melonds
+libretro-mesen
+libretro-mesen-s
+libretro-mgba
+libretro-mupen64plus-next
+libretro-nestopia
+libretro-overlays
+libretro-parallel-n64
+libretro-pcsx-rearmed
+libretro-picodrive
+libretro-play
+libretro-sameboy
+libretro-scummvm
+libretro-shaders-slang
+libretro-snes9x
+libretro-yabause
+
+# MediaTek BT / BlueZ (hci0 comes from the initramfs btstp-bridge)
+bluez
+bluez-utils
+# Qualcomm Sensor Core client (ssccli) for the ADSP IMU path.
+libssc
+btrfs-progs

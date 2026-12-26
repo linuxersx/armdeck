@@ -1,0 +1,12 @@
+#!/bin/sh
+# Taiji Guide/Home hotkey daemon, gated to non-Steam sessions.
+#
+# In a gamescoope Steam session the Guide button belongs to Steam.  The
+# official taiji-hotkeyd would otherwise treat BTN_MODE as "return to Taiji"
+# and/or fight Steam Input for the button.  Wait until gamescope is gone, then
+# exec the unmodified official daemon.
+sleep 2
+while pgrep -x gamescope >/dev/null 2>&1; do
+    sleep 2
+done
+exec /usr/libexec/taiji/taiji-hotkeyd

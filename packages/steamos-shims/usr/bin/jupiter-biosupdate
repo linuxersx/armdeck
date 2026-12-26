@@ -1,0 +1,9 @@
+#!/bin/bash
+# armdeck-osp — BIOS 更新钩子。
+#
+# 「设置 > 系统 > 检查更新」会把缺失的助手（退出码 127）当作检查失败并显示
+# "更新错误"。exit 0 = 无 BIOS 更新。
+#
+# 注意：不要在这里复用 steamos-update —— BIOS 检查用的是相反的退出码约定，
+# steamos-update 的 7 会被它读成「有更新可用」从而误报弹窗。
+exit 0

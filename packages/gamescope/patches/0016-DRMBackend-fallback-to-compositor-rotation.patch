@@ -1,0 +1,36 @@
+--- a/src/Backends/DRMBackend.cpp
++++ b/src/Backends/DRMBackend.cpp
+@@ -4316,6 +4316,33 @@
+ 
+ 				xwm_log.errorf("Failed to prepare 1-layer flip (%s), trying again with previous mode if modeset needed", strerror( -ret ));
+ 
++				// Some drivers (e.g. Qualcomm DPU with UBWC) advertise
++				// ROTATE_90/270 on the primary plane but reject the atomic
++				// commit with EINVAL. Retrying the same flip every frame only
++				// spams the log and leaves the panel black. Switch this output
++				// to compositor rotation once; the next frame will build a
++				// rotated composite (bNeedsFullComposite sees g_uOutputRotation).
++				if ( ret == -EINVAL && !g_bForceCompositionRotation &&
++				     g_uOutputRotation == 0 && g_DRM.pConnector != nullptr )
++				{
++					uint32_t uStep = 0;
++					switch ( g_DRM.pConnector->GetCurrentOrientation() )
++					{
++					case GAMESCOPE_PANEL_ORIENTATION_90:  uStep = 1; break;
++					case GAMESCOPE_PANEL_ORIENTATION_180: uStep = 2; break;
++					case GAMESCOPE_PANEL_ORIENTATION_270: uStep = 3; break;
++					default: break;
++					}
++					if ( uStep != 0 )
++					{
++						g_bForceCompositionRotation = true;
++						g_uOutputRotation = uStep;
++						xwm_log.infof("Scanout rotation failed; falling back to compositor rotation");
++						this->DirtyState( true, false );
++						return ret;
++					}
++				}
++
+ 				// Try once again to in case we need to fall back to another mode.
+ 				ret = drm_prepare( &g_DRM, bAsync, &compositeFrameInfo );
+ 

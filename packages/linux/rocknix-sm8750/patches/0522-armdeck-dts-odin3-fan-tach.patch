@@ -1,0 +1,46 @@
+diff --git a/arch/arm64/boot/dts/qcom/cq8725s-ayn-common.dtsi b/arch/arm64/boot/dts/qcom/cq8725s-ayn-common.dtsi
+--- a/arch/arm64/boot/dts/qcom/cq8725s-ayn-common.dtsi
++++ b/arch/arm64/boot/dts/qcom/cq8725s-ayn-common.dtsi
+@@ -9,6 +9,7 @@
+ #include <dt-bindings/leds/common.h>
+ #include <dt-bindings/regulator/qcom,rpmh-regulator.h>
+ #include <dt-bindings/input/qcom,hv-haptics.h>
++#include <dt-bindings/interrupt-controller/irq.h>
+ #include "sm8750.dtsi"
+ #include "pm8550.dtsi"
+ #define PMK8550VE_SID 8
+@@ -98,7 +99,18 @@
+ 		#cooling-cells = <2>;
+ 		cooling-levels = <0 30 45 60 70 90 120 150>;
+ 		pinctrl-names = "default";
+-		pinctrl-0 = <&fan_pwm_default>;
++		pinctrl-0 = <&fan_pwm_default>, <&fan_int>;
++
++		/* GPIO129 为风扇 FG/TACH 测速输入，4 脉冲/转（与 Odin2 一致）。 */
++		/* GPIO129 is the fan FG/TACH tach input, 4 pulses/rev (consistent with Odin2). */
++		pulses-per-revolution = <4>;
++		interrupt-parent = <&tlmm>;
++		interrupts = <129 IRQ_TYPE_EDGE_FALLING>;
++
++		/* 暴露 fan1_target/recalculate 供 Fantastic 闭环调速，最低 PWM 保持 51。 */
++		/* Expose fan1_target/recalculate for Fantastic closed-loop control; minimum PWM stays 51. */
++		fan-target-control;
++		fan-min-pwm = <51>;
+ 	};
+ 
+ 	gpio-keys {
+@@ -1293,6 +1303,14 @@
+ 		output-low;
+ 	};
+ 
++	fan_int: fan-int-state {
++		pins = "gpio129";
++		function = "gpio";
++		drive-strength = <2>;
++		bias-pull-down;
++		input-enable;
++	};
++
+ 	i2s1_default: i2s1-default-state {
+ 		sck-pins {
+ 			pins = "gpio121";

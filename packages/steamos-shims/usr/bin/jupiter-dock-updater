@@ -1,0 +1,10 @@
+#!/bin/bash
+# armdeck-osp — Steam Deck 底座固件更新器（jupiter-dock-updater 兼容桩）。
+# 本机没有底座固件 OTA；--check 返回 7 = 无更新可用，其余动作直接成功。
+set -u
+for arg in "$@"; do
+  case "${arg}" in
+    --check|-c|check) exit 7 ;;
+  esac
+done
+exit 0

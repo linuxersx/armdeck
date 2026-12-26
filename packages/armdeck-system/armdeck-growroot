@@ -1,0 +1,95 @@
+#!/bin/sh
+# First boot: expand the root partition and its ext4 filesystem so the image
+# uses the whole SD card instead of the fixed size it was flashed with.
+#
+# Runs once (marker file). Safe to run repeatedly: it only touches the last
+# partition when it does not already reach the end of the disk, and only grows
+# the filesystem online.
+set -u
+
+MARKER="${KONKR_GROW_MARKER:-/var/lib/konkr/growroot.done}"
+log() { echo "[armdeck-growroot] $*"; }
+
+[ -e "$MARKER" ] && exit 0
+mkdir -p "${MARKER%/*}" 2>/dev/null || true
+
+dev="$(findmnt -n -o SOURCE / 2>/dev/null || true)"
+[ -n "$dev" ] || { log "cannot determine root device"; exit 0; }
+dev="$(readlink -f "$dev")"
+name="${dev##*/}"
+sysdir="/sys/class/block/$name"
+[ -r "$sysdir/partition" ] || { log "$dev is not a partition, skip"; exit 0; }
+
+pnum="$(cat "$sysdir/partition")"
+start="$(cat "$sysdir/start")"
+psize="$(cat "$sysdir/size")"
+disk="$(lsblk -no PKNAME "$dev" 2>/dev/null | head -1)"
+[ -n "$disk" ] || { log "cannot find parent disk for $dev"; exit 0; }
+diskdev="/dev/${disk##*/}"
+dsize="$(cat "/sys/class/block/$disk/size" 2>/dev/null || true)"
+[ -n "$dsize" ] || { log "cannot read disk size for $disk"; exit 0; }
+
+# Only handle the last partition: growing a middle partition would move data.
+last=0
+for f in /sys/class/block/"$disk"/*/partition; do
+    [ -e "$f" ] || continue
+    n="$(cat "$f" 2>/dev/null || echo 0)"
+    [ "$n" -gt "$last" ] 2>/dev/null && last="$n"
+done
+if [ "$pnum" != "$last" ]; then
+    log "root is p$pnum, not the last partition (p$last); skip"
+    exit 0
+fi
+
+fstype="$(blkid -s TYPE -o value "$dev" 2>/dev/null || true)"
+case "$fstype" in
+    ext2|ext3|ext4) ;;
+    *)
+        log "$dev is $fstype, not ext2/3/4; skip"
+        : > "$MARKER"
+        exit 0
+        ;;
+esac
+if [ "$fstype" != "ext4" ]; then
+    log "$dev is $fstype; resize2fs will still grow it"
+    : > "$MARKER"
+    exit 0
+fi
+
+# Leave at least 4 MiB at the end untouched: GPT reserves the backup header
+# there, and partition alignment usually leaves ~1 MiB anyway.
+gap=$((dsize - start - psize))
+if [ "$gap" -gt 8192 ]; then
+    log "growing $disk partition $pnum ($psize -> $((dsize - start)) sectors)"
+    # A dd-flashed image keeps the GPT backup header at the old (smaller) end
+    # of the card. parted --fix relocates it before sfdisk extends the last
+    # partition; without this sfdisk refuses to grow past the stale header.
+    parted -s -f "$diskdev" print >/dev/null 2>&1 || true
+    if ! printf ', +\n' | sfdisk --no-reread --force -N "$pnum" "$diskdev" >/dev/null 2>&1; then
+        log "sfdisk failed; leaving the partition untouched"
+        exit 0
+    fi
+    # The disk is mounted, so the kernel refuses a full partition table
+    # re-read; partx updates the single partition through BLKPG instead.
+    partx -u "$diskdev" >/dev/null 2>&1 || blockdev --rereadpt "$diskdev" >/dev/null 2>&1 || true
+    psize="$(cat "$sysdir/size" 2>/dev/null || echo "$psize")"
+fi
+
+part_bytes=$((psize * 512))
+fs_blocks="$(dumpe2fs -h "$dev" 2>/dev/null | awk -F: '/^Block count:/{gsub(/[ \t]/,"",$2); print $2}')"
+fs_bsize="$(dumpe2fs -h "$dev" 2>/dev/null | awk -F: '/^Block size:/{gsub(/[ \t]/,"",$2); print $2}')"
+if [ -n "$fs_blocks" ] && [ -n "$fs_bsize" ]; then
+    fs_bytes=$((fs_blocks * fs_bsize))
+    # Less than 32 MiB of slack: nothing worth resizing.
+    if [ $((part_bytes - fs_bytes)) -gt $((32 * 1024 * 1024)) ]; then
+        log "resizing ext4: $fs_bytes -> $part_bytes bytes"
+        if ! resize2fs "$dev"; then
+            log "resize2fs failed; will retry on next boot"
+            exit 0
+        fi
+    fi
+fi
+
+log "done: $(df -h / | tail -1)"
+: > "$MARKER"
+exit 0

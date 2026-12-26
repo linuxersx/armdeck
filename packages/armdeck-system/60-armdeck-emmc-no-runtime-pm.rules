@@ -1,0 +1,5 @@
+# Air Mini / Konkr 11S000 eMMC: runtime autosuspend + resume makes the card
+# re-issue EXT_CSD PART_CONFIG and hang ("Card stuck being busy", cmd=6
+# host error 0x2). Keep the card (and its block device) runtime-active.
+ACTION=="add|change", SUBSYSTEM=="mmc", KERNEL=="mmc0:0001", ATTR{power/control}="on"
+ACTION=="add|change", SUBSYSTEM=="block", KERNEL=="mmcblk0", ATTR{device/power/control}="on"

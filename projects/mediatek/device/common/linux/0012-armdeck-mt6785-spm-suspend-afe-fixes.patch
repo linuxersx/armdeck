@@ -1,0 +1,925 @@
+diff --git a/drivers/clk/mediatek/clk-mt6785-infra.c b/drivers/clk/mediatek/clk-mt6785-infra.c
+index 3688b7af1..be88a8b43 100644
+--- a/drivers/clk/mediatek/clk-mt6785-infra.c
++++ b/drivers/clk/mediatek/clk-mt6785-infra.c
+@@ -42,6 +42,10 @@ static const struct mtk_gate_regs infra3_cg_regs = {
+ 	GATE_MTK(_id, _name, _parent, &infra1_cg_regs, _shift, \
+ 		 &mtk_clk_gate_ops_setclr)
+ 
++#define GATE_INFRA1_FLAGS(_id, _name, _parent, _shift, _flag)        \
++	GATE_MTK_FLAGS(_id, _name, _parent, &infra1_cg_regs, _shift, \
++		       &mtk_clk_gate_ops_setclr, _flag)
++
+ #define GATE_INFRA2(_id, _name, _parent, _shift)               \
+ 	GATE_MTK(_id, _name, _parent, &infra2_cg_regs, _shift, \
+ 		 &mtk_clk_gate_ops_setclr)
+@@ -91,7 +95,13 @@ static const struct mtk_gate infra_clks[] = {
+ 	GATE_INFRA1(CLK_INFRA_MSDC0, "infra_msdc0", "top_msdc50_0_hclk", 2),
+ 	GATE_INFRA1(CLK_INFRA_MSDC1, "infra_msdc1", "top_axi", 4),
+ 	GATE_INFRA1(CLK_INFRA_MSDC0_SRC, "infra_msdc0_src", "top_msdc50_0", 6),
+-	GATE_INFRA1(CLK_INFRA_DVFSRC, "infra_dvfsrc", "clk26m", 7),
++	/*
++	 * SPM/ATF use the DVFSRC hardware during deep suspend; keep its gate on.
++	 * Boards without a Linux DVFSRC consumer would otherwise have it closed
++	 * by clk_disable_unused(), making PSCI suspend never return.
++	 */
++	GATE_INFRA1_FLAGS(CLK_INFRA_DVFSRC, "infra_dvfsrc", "clk26m", 7,
++			  CLK_IS_CRITICAL),
+ 	GATE_INFRA1(CLK_INFRA_GCPU, "infra_gcpu", "top_axi", 8),
+ 	GATE_INFRA1(CLK_INFRA_TRNG, "infra_trng", "top_axi", 9),
+ 	GATE_INFRA1(CLK_INFRA_AUXADC, "infra_auxadc", "clk26m", 10),
+diff --git a/drivers/input/joystick/mtk-gamepad.c b/drivers/input/joystick/mtk-gamepad.c
+index 2d30133b3..9da298e06 100644
+--- a/drivers/input/joystick/mtk-gamepad.c
++++ b/drivers/input/joystick/mtk-gamepad.c
+@@ -205,7 +205,7 @@ static void mtk_gamepad_btn_poll(struct work_struct *work)
+ 	}
+ 	if (sync)
+ 		input_sync(gp->input);
+-	schedule_delayed_work(&gp->btn_work, msecs_to_jiffies(gp->poll_ms));
++	queue_delayed_work(system_freezable_wq, &gp->btn_work, msecs_to_jiffies(gp->poll_ms));
+ }
+ 
+ static void mtk_gamepad_stick_poll(struct work_struct *work)
+@@ -236,7 +236,7 @@ static void mtk_gamepad_stick_poll(struct work_struct *work)
+ 		gp->stk_logged = true;
+ 
+ 	input_sync(gp->input);
+-	schedule_delayed_work(&gp->stick_work,
++	queue_delayed_work(system_freezable_wq, &gp->stick_work,
+ 			      msecs_to_jiffies(gp->poll_ms));
+ }
+ 
+@@ -273,7 +273,10 @@ static void mtk_gamepad_trigger_poll(struct work_struct *work)
+ 
+ 	/* SGM58031 单次转换每次要 ~20ms（两个通道 ~40ms），这里不能
+-	 * 按 8ms 排；摇杆和按键已经拆到各自的 work，互不阻塞。 */
++	 * SGM58031 single conversion takes ~20ms (~40ms for two channels), so scheduling cannot
++	 * 按 8ms 排；摇杆和按键已经拆到各自的 work，互不阻塞。
++	 * be at 8ms; sticks and buttons are split into their own work and do not block each other.
++	 */
+-	schedule_delayed_work(&gp->trig_work,
++	queue_delayed_work(system_freezable_wq, &gp->trig_work,
+ 			      msecs_to_jiffies(gp->poll_ms));
+ }
+ 
+@@ -449,11 +449,11 @@ static int mtk_gamepad_probe(struct i2c_client *client)
+ 		return dev_err_probe(dev, ret, "failed to add mode attribute\n");
+ 	INIT_DELAYED_WORK(&gp->stick_work, mtk_gamepad_stick_poll);
+ 	INIT_DELAYED_WORK(&gp->trig_work, mtk_gamepad_trigger_poll);
+-	schedule_delayed_work(&gp->stick_work, msecs_to_jiffies(gp->poll_ms));
+-	schedule_delayed_work(&gp->trig_work, msecs_to_jiffies(gp->poll_ms));
++	queue_delayed_work(system_freezable_wq, &gp->stick_work, msecs_to_jiffies(gp->poll_ms));
++	queue_delayed_work(system_freezable_wq, &gp->trig_work, msecs_to_jiffies(gp->poll_ms));
+ 	INIT_DELAYED_WORK(&gp->btn_work, mtk_gamepad_btn_poll);
+ 	if (gp->nbuttons)
+-		schedule_delayed_work(&gp->btn_work,
++		queue_delayed_work(system_freezable_wq, &gp->btn_work,
+ 				      msecs_to_jiffies(gp->poll_ms));
+ 
+ 	dev_info(dev, "MTK gamepad ready (poll %d ms, buttons %d)\n",
+diff --git a/drivers/misc/mediatek/sspm/v1/sspm_ipi_mbox.c b/drivers/misc/mediatek/sspm/v1/sspm_ipi_mbox.c
+index 10193dcac..d82953887 100644
+--- a/drivers/misc/mediatek/sspm/v1/sspm_ipi_mbox.c
++++ b/drivers/misc/mediatek/sspm/v1/sspm_ipi_mbox.c
+@@ -754,7 +754,7 @@ int sspm_ipi_send_sync(int mid, int opts, void *buffer, int slot,
+ 
+ 	return ret;
+ }
+-EXPORT_SYMBOL(sspm_ipi_send_sync);
++EXPORT_SYMBOL_GPL(sspm_ipi_send_sync);
+ 
+ static unsigned int ipi_isr_cb(unsigned int mbno, void __iomem *base,
+ 	unsigned int irq)
+diff --git a/drivers/soc/mediatek/Kconfig b/drivers/soc/mediatek/Kconfig
+index 07dfacb96..c242bf3fc 100644
+--- a/drivers/soc/mediatek/Kconfig
++++ b/drivers/soc/mediatek/Kconfig
+@@ -98,4 +98,13 @@ config MTK_CPUHP_MT6785
+ 	  vendor ATF expectations.  Without it the next PSCI CPU_ON may never
+ 	  complete on this platform.
+ 
++config MTK_SPM_SUSPEND
++	bool "MediaTek MT6785 deep suspend support"
++	depends on ARCH_MEDIATEK && PM_SLEEP && ARM64
++	help
++	  Glue between the mainline suspend core, SSPM and MediaTek SPM
++	  firmware for MT6785 suspend-to-RAM.  The SPM firmware is loaded by
++	  LK from the spmfw partition; this driver supplies the runtime
++	  handshake and registers the platform suspend operations.
++
+ endmenu
+diff --git a/drivers/soc/mediatek/Makefile b/drivers/soc/mediatek/Makefile
+index d3519bc77..5d9511bc8 100644
+--- a/drivers/soc/mediatek/Makefile
++++ b/drivers/soc/mediatek/Makefile
+@@ -10,3 +10,4 @@ obj-$(CONFIG_MTK_MMSYS) += mtk-mutex.o
+ obj-$(CONFIG_MTK_SVS) += mtk-svs.o
+ obj-$(CONFIG_MTK_SOCINFO) += mtk-socinfo.o
+ obj-$(CONFIG_MTK_CPUHP_MT6785) += mtk-cpuhp-mt6785.o
++obj-$(CONFIG_MTK_SPM_SUSPEND) += mtk-spm-suspend.o
+diff --git a/sound/soc/mediatek/mt8183/mt8183-afe-common.h b/sound/soc/mediatek/mt8183/mt8183-afe-common.h
+index 40ab48c15..6ed235532 100644
+--- a/sound/soc/mediatek/mt8183/mt8183-afe-common.h
++++ b/sound/soc/mediatek/mt8183/mt8183-afe-common.h
+@@ -92,6 +92,9 @@ struct mt8183_afe_private {
+ 
+ 	/* mck */
+ 	int mck_rate[MT8183_MCK_NUM];
++
++	/* Register snapshot across system deep suspend (audio domain off). */
++	u32 *suspend_regs;
+ };
+ 
+ unsigned int mt8183_general_rate_transform(struct device *dev,
+diff --git a/sound/soc/mediatek/mt8183/mt8183-afe-pcm.c b/sound/soc/mediatek/mt8183/mt8183-afe-pcm.c
+index ef8624972..f1fc1ab98 100644
+--- a/sound/soc/mediatek/mt8183/mt8183-afe-pcm.c
++++ b/sound/soc/mediatek/mt8183/mt8183-afe-pcm.c
+@@ -805,6 +805,148 @@ static int mt8183_afe_runtime_resume(struct device *dev)
+ 	return 0;
+ }
+ 
++/* AFE registers actually touched by the MT8183/MT6785 AFE and machine
++ * drivers.  Snapshot only these instead of sweeping 0..AFE_MAX_REGISTER:
++ * the full sweep also reads undefined holes and ASRC blocks whose clocks
++ * may be off and can wedge the bus on system suspend/resume. */
++static const u16 mt8183_afe_suspend_regs[] = {
++	0x0000, /* AUDIO_TOP_CON0 */
++	0x0010, /* AFE_DAC_CON0 */
++	0x0018, /* AFE_I2S_CON */
++	0x0020, /* AFE_CONN0 */
++	0x0024, /* AFE_CONN1 */
++	0x002c, /* AFE_CONN3 */
++	0x0030, /* AFE_CONN4 */
++	0x0034, /* AFE_I2S_CON1 */
++	0x0038, /* AFE_I2S_CON2 */
++	0x0040, /* AFE_I2S_CON3 */
++	0x004c, /* AFE_DAC_CON1 */
++	0x005c, /* AFE_CONN5 */
++	0x006c, /* AFE_CONN_24BIT */
++	0x00bc, /* AFE_CONN6 */
++	0x00cc, /* AFE_MEMIF_MSB */
++	0x0108, /* AFE_ADDA_DL_SRC2_CON0 */
++	0x010c, /* AFE_ADDA_DL_SRC2_CON1 */
++	0x0114, /* AFE_ADDA_UL_SRC_CON0 */
++	0x0120, /* AFE_ADDA_TOP_CON0 */
++	0x0124, /* AFE_ADDA_UL_DL_CON0 */
++	0x0260, /* AFE_ADDA_PREDIS_CON0 */
++	0x0264, /* AFE_ADDA_PREDIS_CON1 */
++	0x0290, /* AFE_ADDA_IIR_COEF_02_01 */
++	0x0294, /* AFE_ADDA_IIR_COEF_04_03 */
++	0x0298, /* AFE_ADDA_IIR_COEF_06_05 */
++	0x029c, /* AFE_ADDA_IIR_COEF_08_07 */
++	0x02a0, /* AFE_ADDA_IIR_COEF_10_09 */
++	0x02e0, /* AFE_DAC_CON2 */
++	0x02e4, /* AFE_IRQ_MCU_CON1 */
++	0x02ec, /* AFE_DAC_MON */
++	0x0350, /* AFE_VUL_D2_BASE */
++	0x0358, /* AFE_VUL_D2_END */
++	0x035c, /* AFE_VUL_D2_CUR */
++	0x0370, /* AFE_HDMI_OUT_CON0 */
++	0x0374, /* AFE_HDMI_OUT_BASE */
++	0x0378, /* AFE_HDMI_OUT_CUR */
++	0x037c, /* AFE_HDMI_OUT_END */
++	0x0390, /* AFE_HDMI_CONN0 */
++	0x03a0, /* AFE_IRQ_MCU_CON0 */
++	0x03a4, /* AFE_IRQ_MCU_STATUS */
++	0x03a8, /* AFE_IRQ_MCU_CLR */
++	0x03b4, /* AFE_IRQ_MCU_EN */
++	0x03f0, /* AFE_APLL1_TUNER_CFG */
++	0x03f4, /* AFE_APLL2_TUNER_CFG */
++	0x03f8, /* AFE_MEMIF_HD_MODE */
++	0x03fc, /* AFE_MEMIF_HDALIGN */
++	0x0408, /* AFE_CONN33 */
++	0x0420, /* AFE_CONN7 */
++	0x0438, /* AFE_CONN8 */
++	0x044c, /* AFE_CONN12 */
++	0x0460, /* AFE_CONN17 */
++	0x0464, /* AFE_CONN18 */
++	0x0470, /* AFE_CONN21 */
++	0x0474, /* AFE_CONN22 */
++	0x047c, /* AFE_CONN24 */
++	0x04b8, /* AFE_CONN27 */
++	0x04bc, /* AFE_CONN28 */
++	0x04c0, /* AFE_CONN29 */
++	0x04c4, /* AFE_CONN30 */
++	0x04c8, /* AFE_CONN31 */
++	0x04cc, /* AFE_CONN32 */
++	0x0548, /* AFE_TDM_CON1 */
++	0x054c, /* AFE_TDM_CON2 */
++	0x0994, /* AFE_CONN_24BIT_1 */
++	0x09ac, /* AFE_CONN38 */
++	0x09c0, /* AFE_CONN39 */
++	0x09f8, /* AFE_I2S_CON4 */
++	0x0b80, /* AFE_VUL_D2_BASE_MSB */
++	0x0b88, /* AFE_VUL_D2_END_MSB */
++	0x0b8c, /* AFE_VUL_D2_CUR_MSB */
++	0x0ba4, /* AFE_HDMI_OUT_BASE_MSB */
++	0x0ba8, /* AFE_HDMI_OUT_CUR_MSB */
++	0x0bac, /* AFE_HDMI_OUT_END_MSB */
++	0x0c50, /* AFE_ADDA_DL_SDM_DCCOMP_CON */
++	0x0dd0, /* AFE_HD_ENGEN_ENABLE */
++	0x0e00, /* AFE_ADDA_MTKAIF_CFG0 */
++	0x0e20, /* AFE_ADDA_MTKAIF_RX_CFG0 */
++	0x0e28, /* AFE_ADDA_MTKAIF_RX_CFG2 */
++	0x0e40, /* AFE_AUD_PAD_TOP */
++};
++
++static int mt8183_afe_system_suspend(struct device *dev)
++{
++	struct mtk_base_afe *afe = dev_get_drvdata(dev);
++	struct mt8183_afe_private *afe_priv = afe->platform_priv;
++	unsigned int i;
++	u32 val;
++	int ret;
++
++	if (!afe->regmap || !afe_priv->suspend_regs)
++		return 0;
++
++	for (i = 0; i < ARRAY_SIZE(mt8183_afe_suspend_regs); i++) {
++		unsigned int reg = mt8183_afe_suspend_regs[i];
++
++		ret = regmap_read(afe->regmap, reg, &val);
++		if (!ret)
++			afe_priv->suspend_regs[reg / 4] = val;
++	}
++	dev_info(afe->dev, "AFE: saved registers for system suspend\n");
++	return 0;
++}
++
++static int mt8183_afe_system_resume(struct device *dev)
++{
++	struct mtk_base_afe *afe = dev_get_drvdata(dev);
++	struct mt8183_afe_private *afe_priv = afe->platform_priv;
++	unsigned int i;
++	u32 reg;
++	int ret;
++
++	if (!afe->regmap || !afe_priv->suspend_regs)
++		return 0;
++
++	/* The AUDIO power domain is powered off in deep suspend; restore the
++	 * saved AFE configuration registers, then re-apply the always-on
++	 * baseline bits (AFE_ON, DCM, 24-bit output and AFE_CONN_24BIT). */
++	for (i = 0; i < ARRAY_SIZE(mt8183_afe_suspend_regs); i++) {
++		unsigned int off = mt8183_afe_suspend_regs[i];
++		u32 val = afe_priv->suspend_regs[off / 4];
++
++		if (val)
++			regmap_write(afe->regmap, off, val);
++	}
++	regmap_update_bits(afe->regmap, AUDIO_TOP_CON0, 1U << 29, 1U << 29);
++	regmap_update_bits(afe->regmap, AFE_MEMIF_MSB,
++			   CPU_HD_ALIGN_MASK_SFT, 0);
++	regmap_write(afe->regmap, AFE_CONN_24BIT, 0xffffffff);
++	regmap_write(afe->regmap, AFE_CONN_24BIT_1, 0xffffffff);
++	regmap_update_bits(afe->regmap, AFE_DAC_CON0, AFE_ON_MASK_SFT,
++			   AFE_ON_MASK_SFT);
++	ret = regmap_read(afe->regmap, AFE_DAC_CON0, &reg);
++	dev_info(afe->dev, "AFE: restored registers after resume, DAC_CON0=0x%x ret=%d\n",
++		 reg, ret);
++	return 0;
++}
++
+ static int mt8183_dai_memif_register(struct mtk_base_afe *afe)
+ {
+ 	struct mtk_base_afe_dai *dai;
+@@ -862,6 +1004,10 @@ static int mt8183_afe_pcm_dev_probe(struct platform_device *pdev)
+ 		return -ENOMEM;
+ 
+ 	afe_priv = afe->platform_priv;
++	afe_priv->suspend_regs = devm_kcalloc(dev, AFE_MAX_REGISTER / 4 + 1,
++					      sizeof(u32), GFP_KERNEL);
++	if (!afe_priv->suspend_regs)
++		return -ENOMEM;
+ 	afe->dev = dev;
+ 
+ 	ret = devm_of_reserved_mem_device_init(dev);
+@@ -1072,6 +1218,8 @@ MODULE_DEVICE_TABLE(of, mt8183_afe_pcm_dt_match);
+ static const struct dev_pm_ops mt8183_afe_pm_ops = {
+ 	RUNTIME_PM_OPS(mt8183_afe_runtime_suspend,
+ 		       mt8183_afe_runtime_resume, NULL)
++	SET_SYSTEM_SLEEP_PM_OPS(mt8183_afe_system_suspend,
++				mt8183_afe_system_resume)
+ };
+ 
+ static struct platform_driver mt8183_afe_pcm_driver = {
+diff --git a/drivers/soc/mediatek/mtk-spm-suspend.c b/drivers/soc/mediatek/mtk-spm-suspend.c
+new file mode 100644
+--- /dev/null
++++ b/drivers/soc/mediatek/mtk-spm-suspend.c
+@@ -0,0 +1,613 @@
++// SPDX-License-Identifier: GPL-2.0-only
++// Copyright (c) 2026 ArmDeck
++/*
++ * Minimal MediaTek MT6785 deep-suspend glue.
++ *
++ * The mainline kernel only knows how to enter s2idle on MT6785.  Entering
++ * real suspend-to-RAM requires the SPM firmware interface used by the MTK
++ * trusted firmware:
++ *
++ *   - notify SSPM through the SPM_SUSPEND IPI before entering suspend;
++ *   - pass the PCM flags/timer/resource request to ATF;
++ *   - enter the MT6785 suspend power state (0x01010005) through PSCI;
++ *   - notify SSPM with SPM_RESUME after returning.
++ *
++ * The SPM firmware itself is loaded by LK (load_spm()) and lives in the
++ * spmfw partition; this driver only supplies the runtime handshake.
++ */
++
++#include <linux/arm-smccc.h>
++#include <linux/cpu_pm.h>
++#include <linux/cpu.h>
++#include <linux/errno.h>
++#include <linux/init.h>
++#include <linux/interrupt.h>
++#include <linux/io.h>
++#include <linux/kernel.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/of_address.h>
++#include <linux/of_irq.h>
++#include <linux/platform_device.h>
++#include <linux/sched/clock.h>
++#include <clocksource/arm_arch_timer.h>
++#include <linux/suspend.h>
++#include <asm/suspend.h>
++
++#define MTK_SIP_SMC_AARCH_BIT			0x40000000UL
++#define MTK_SIP_KERNEL_SPM_SUSPEND_ARGS		(0x82000220UL | MTK_SIP_SMC_AARCH_BIT)
++#define MTK_SIP_KERNEL_SPM_FIRMWARE_STATUS	(0x82000221UL | MTK_SIP_SMC_AARCH_BIT)
++#define MTK_SIP_KERNEL_SPM_IRQ0_HANDLER		(0x82000222UL | MTK_SIP_SMC_AARCH_BIT)
++#define MTK_SIP_KERNEL_SPM_ARGS			(0x8200022aUL | MTK_SIP_SMC_AARCH_BIT)
++#define MTK_SIP_KERNEL_SPM_PWR_CTRL_ARGS	(0x82000224UL | MTK_SIP_SMC_AARCH_BIT)
++#define MTK_SIP_KERNEL_SPM_GET_PWR_CTRL_ARGS	(0x8200022bUL | MTK_SIP_SMC_AARCH_BIT)
++#define SPM_PWR_CTRL_SUSPEND			17
++#define PW_WAKE_SRC				12
++/*
++ * Deep suspend is woken only by the PMIC power key / RTC alarm:
++ * KP_IRQ_B (PMIC power key), EINT/SYS_CIRQ (PMIC irq line carrying RTC
++ * alarm and keys) and SPM_CPU_WAKEUP_EVENT (internal SPM->CPU wake signal
++ * needed for CPU0 to exit WFI).  Do not enable WiFi/BT, USB, modem, timers
++ * or other peripheral wake sources here.
++ */
++#define WAKE_SRC_KP_IRQ_B			(1U << 2)
++#define WAKE_SRC_EINT_EVENT_B			(1U << 6)
++#define WAKE_SRC_SYS_CIRQ_IRQ_B			(1U << 22)
++#define WAKE_SRC_SPM_CPU_WAKEUP_EVENT		(1U << 28)
++
++/* MTK_SIP_KERNEL_SPM_ARGS commands (vendor mtk_spm_internal.h). */
++#define SPM_ARGS_SPMFW_IDX_KICK		0
++#define SPM_ARGS_PCM_WDT		8
++#define SPM_FIRMWARE_IDX		4266
++
++/* SSPM SPM_SUSPEND IPI command/response layout (MT6785). */
++#define IPI_ID_SPM_SUSPEND		7
++#define IPI_OPT_POLLING			1
++#define SPM_D_LEN			8
++#define SPM_SUSPEND_CMD			0
++#define SPM_RESUME_CMD			1
++
++#define SPM_FLAG_DISABLE_VCORE_DVS	(1U << 3)
++#define SPM_FLAG_DISABLE_VCORE_DFS	(1U << 4)
++#define SPM_FLAG1_ENABLE_BIG_BUCK_OFF	(1U << 7)
++#define SPM_FLAG1_ENABLE_BIG_BUCK_ON	(1U << 8)
++#define SPM_FLAG1_FORCE_CPU_BUCK_OFF	(1U << 9)
++#define SPM_FLAG1_DISABLE_VS1_VOTER	(1U << 22)
++#define SPM_FLAG1_DISABLE_VS2_VOTER	(1U << 23)
++
++#define MTK_SPM_SUSPEND_PSCI_STATE	0x01010005U
++#define MTK_SPM_SUSPEND_FLAGS		(SPM_FLAG_DISABLE_VCORE_DVS | \
++					 SPM_FLAG_DISABLE_VCORE_DFS)
++#define MTK_SPM_SUSPEND_FLAGS1		(SPM_FLAG1_ENABLE_BIG_BUCK_OFF | \
++					 SPM_FLAG1_ENABLE_BIG_BUCK_ON | \
++					 SPM_FLAG1_FORCE_CPU_BUCK_OFF | \
++					 SPM_FLAG1_DISABLE_VS1_VOTER | \
++					 SPM_FLAG1_DISABLE_VS2_VOTER)
++/* Vendor SPM_WAKE_PERIOD: periodic wake to let the AP check battery state. */
++#define MTK_SPM_SUSPEND_WAKE_SEC	600U
++#define MTK_SPM_SUSPEND_TIMER_TICKS	(MTK_SPM_SUSPEND_WAKE_SEC * 32768U)
++#define MTK_SPM_PCM_WDT_SEC		30
++#define MTK_SPM_IRQ_STA			0x130
++
++/* APXGPT (legacy GPT) block; mainline uses systimer@10017000 instead. */
++#define APXGPT_PHYS			0x10008000UL
++#define APXGPT_IRQ_EN			0x00
++#define APXGPT_IRQ_STA			0x04
++#define APXGPT_IRQ_ACK			0x08
++#define APXGPT5_CON			0x50
++
++/* GICv3 distributor / MTK SYS_CIRQ / sysirq polarity registers. */
++#define GICD_PHYS				0x0c000000UL
++#define GICD_SIZE				0x10000UL
++#define INT_POL_PHYS				0x0c53a650UL
++#define INT_POL_SIZE				0x100UL
++#define CIRQ_PHYS				0x10204000UL
++#define CIRQ_SIZE				0x1000UL
++#define CIRQ_IRQ_NUM				277
++#define CIRQ_SPI_START				64
++
++#define GICD_ISENABLER				0x100
++#define GICD_ICENABLER				0x180
++#define GICD_ISPENDR				0x200
++#define GICD_ICFGR				0xc00
++
++#define CIRQ_STA_BASE				0x000
++#define CIRQ_ACK_BASE				0x040
++#define CIRQ_MASK_BASE				0x080
++#define CIRQ_MASK_SET_BASE			0x0c0
++#define CIRQ_MASK_CLR_BASE			0x100
++#define CIRQ_SENS_BASE				0x140
++#define CIRQ_SENS_SET_BASE			0x180
++#define CIRQ_SENS_CLR_BASE			0x1c0
++#define CIRQ_POL_BASE				0x200
++#define CIRQ_POL_SET_BASE			0x240
++#define CIRQ_POL_CLR_BASE			0x280
++#define CIRQ_CON				0x300
++
++struct mtk_spm {
++	void __iomem *base;
++	void __iomem *gicd;
++	void __iomem *cirq;
++	void __iomem *int_pol;
++	unsigned int spm_hwirq;
++	unsigned int pmic_hwirq;
++	u32 gic_en[16];
++	int irq;
++};
++
++static struct mtk_spm *spm;
++
++static int mtk_cirq_set_pol(unsigned int n, bool pos)
++{
++	u32 bit = BIT(n % 32);
++	u32 reg = (n / 32) * 4;
++
++	writel(bit, spm->cirq + reg + (pos ? CIRQ_POL_SET_BASE : CIRQ_POL_CLR_BASE));
++	return 0;
++}
++
++static int mtk_cirq_set_sens(unsigned int n, bool edge)
++{
++	u32 bit = BIT(n % 32);
++	u32 reg = (n / 32) * 4;
++
++	writel(bit, spm->cirq + reg + (edge ? CIRQ_SENS_CLR_BASE : CIRQ_SENS_SET_BASE));
++	return 0;
++}
++
++static void mtk_cirq_mask(unsigned int n)
++{
++	writel(BIT(n % 32), spm->cirq + (n / 32) * 4 + CIRQ_MASK_SET_BASE);
++}
++
++static void mtk_cirq_unmask(unsigned int n)
++{
++	writel(BIT(n % 32), spm->cirq + (n / 32) * 4 + CIRQ_MASK_CLR_BASE);
++}
++
++static u32 mtk_gic_pending_vec(u32 start_hwirq)
++{
++	u32 reg = start_hwirq / 32;
++	u32 shift = start_hwirq % 32;
++	u32 vec;
++
++	if (!shift) {
++		vec = readl(spm->gicd + GICD_ISPENDR + reg * 4);
++	} else {
++		vec = readl(spm->gicd + GICD_ISPENDR + reg * 4) >> shift;
++		vec |= readl(spm->gicd + GICD_ISPENDR + (reg + 1) * 4) << (32 - shift);
++	}
++	return vec;
++}
++
++static void mtk_cirq_ack_all(void)
++{
++	int i;
++	const int nreg = (CIRQ_IRQ_NUM + 31) / 32;
++
++	for (i = 0; i < nreg; i++) {
++		u32 pend = mtk_gic_pending_vec(CIRQ_SPI_START + (i + 1) * 32);
++		u32 mask = readl(spm->cirq + CIRQ_MASK_BASE + i * 4);
++		u32 ack = (~pend) | mask;
++
++		writel(ack, spm->cirq + CIRQ_ACK_BASE + i * 4);
++	}
++	mb();
++}
++
++static void mtk_cirq_mask_all(void)
++{
++	int i;
++	const int nreg = (CIRQ_IRQ_NUM + 31) / 32;
++
++	for (i = 0; i < nreg; i++)
++		writel(0xffffffff, spm->cirq + CIRQ_MASK_SET_BASE + i * 4);
++	mb();
++}
++
++static void mtk_cirq_unmask_all(void)
++{
++	int i;
++	const int nreg = (CIRQ_IRQ_NUM + 31) / 32;
++
++	for (i = 0; i < nreg; i++)
++		writel(0xffffffff, spm->cirq + CIRQ_MASK_CLR_BASE + i * 4);
++	mb();
++}
++
++static void mtk_cirq_enable(void)
++{
++	u32 v;
++
++	mtk_cirq_ack_all();
++	v = readl(spm->cirq + CIRQ_CON);
++	v = (v & 0x7) | 1 | 2;
++	writel(v, spm->cirq + CIRQ_CON);
++}
++
++static void mtk_cirq_disable(void)
++{
++	u32 v = readl(spm->cirq + CIRQ_CON);
++
++	writel((v & 0x7) & ~1, spm->cirq + CIRQ_CON);
++}
++
++static void mtk_cirq_clone_gic(void)
++{
++	unsigned int c;
++
++	mtk_cirq_mask_all();
++	for (c = 0; c < CIRQ_IRQ_NUM; c++) {
++		unsigned int hw = c + 32 + CIRQ_SPI_START;
++		u32 pol = readl(spm->int_pol + ((hw - 32) / 32) * 4);
++		u32 cfg = readl(spm->gicd + GICD_ICFGR + (hw / 16) * 4);
++		u32 word = hw / 32;
++		bool neg = pol & BIT((hw - 32) % 32);
++		bool edge = cfg & (2U << ((hw % 16) * 2));
++		/* Use the pre-mask snapshot: GICD was already disabled so that
++		 * the CPU cannot take interrupts while the PCM runs.  Only the
++		 * PMIC irq line is allowed to wake through SYS_CIRQ (RTC alarm and
++		 * PMIC keys); other wake IRQs (e.g. wlan0) are masked out. */
++		bool enabled = word < 16 && (spm->gic_en[word] & BIT(hw % 32));
++
++		if (spm->pmic_hwirq)
++			enabled = enabled && hw == spm->pmic_hwirq;
++
++		mtk_cirq_set_pol(c, !neg);
++		mtk_cirq_set_sens(c, edge);
++		if (enabled)
++			mtk_cirq_unmask(c);
++		else
++			mtk_cirq_mask(c);
++	}
++}
++
++static void mtk_cirq_flush(void)
++{
++	unsigned int c;
++
++	mtk_cirq_unmask_all();
++	for (c = 0; c < CIRQ_IRQ_NUM; c++) {
++		u32 sta = readl(spm->cirq + CIRQ_STA_BASE + (c / 32) * 4);
++
++		if (sta & BIT(c % 32)) {
++			unsigned int hw = c + 32 + CIRQ_SPI_START;
++
++			writel(BIT(hw % 32), spm->gicd + GICD_ISPENDR + (hw / 32) * 4);
++		}
++	}
++	mtk_cirq_mask_all();
++	mtk_cirq_ack_all();
++}
++
++static void mtk_spm_gic_backup(struct mtk_spm *s)
++{
++	int i;
++
++	if (!s->gicd || !s->cirq || !s->int_pol)
++		return;
++	for (i = 1; i < 16; i++) {
++		s->gic_en[i] = readl(s->gicd + GICD_ISENABLER + i * 4);
++		writel(0xffffffff, s->gicd + GICD_ICENABLER + i * 4);
++	}
++	mb();
++	/* Keep the SPM IRQ line enabled across suspend. */
++	if (s->spm_hwirq >= 32) {
++		writel(BIT(s->spm_hwirq % 32),
++		       s->gicd + GICD_ISENABLER + (s->spm_hwirq / 32) * 4);
++		mb();
++	}
++	mtk_cirq_clone_gic();
++	mtk_cirq_enable();
++}
++
++static void mtk_spm_gic_restore(struct mtk_spm *s)
++{
++	int i;
++
++	if (!s->gicd || !s->cirq || !s->int_pol)
++		return;
++	mtk_cirq_flush();
++	mtk_cirq_disable();
++	for (i = 1; i < 16; i++)
++		writel(s->gic_en[i], s->gicd + GICD_ISENABLER + i * 4);
++	mb();
++}
++
++extern int sspm_ipi_send_sync(int mid, int opts, void *buffer, int slot,
++			      void *retbuf, int retslot);
++
++struct spm_ipi_msg {
++	u32 cmd;
++	u32 ts_l;
++	u32 ts_h;
++	u32 clk_l;
++	u32 clk_h;
++	u32 opt;
++	u32 pad[2];
++};
++
++static long mtk_spm_smc(unsigned long fn, unsigned long a0, unsigned long a1,
++			unsigned long a2, unsigned long a3)
++{
++	struct arm_smccc_res res;
++
++	arm_smccc_smc(fn, a0, a1, a2, a3, 0, 0, 0, &res);
++	return (long)res.a0;
++}
++
++static int mtk_psci_cpu_suspend_finisher(unsigned long state)
++{
++	struct arm_smccc_res res;
++	phys_addr_t pa_cpu_resume = __pa_symbol((unsigned long)cpu_resume);
++
++	arm_smccc_smc(0xc4000001UL, state, pa_cpu_resume, 0, 0, 0, 0, 0, &res);
++	return res.a0 ? -EINVAL : 0;
++}
++
++static int mtk_spm_sspm_command(u32 cmd)
++{
++	u64 ts = sched_clock();
++	u64 clk = arch_timer_read_counter();
++	struct spm_ipi_msg msg = {
++		.cmd = cmd,
++		.ts_l = lower_32_bits(ts),
++		.ts_h = upper_32_bits(ts),
++		.clk_l = lower_32_bits(clk),
++		.clk_h = upper_32_bits(clk),
++	};
++	int (*send)(int, int, void *, int, void *, int);
++	int ack = 0;
++	int ret;
++
++	send = symbol_get(sspm_ipi_send_sync);
++	if (!send) {
++		pr_warn_ratelimited("mtk-spm: SSPM IPI symbol unavailable\n");
++		return -ENODEV;
++	}
++
++	ret = send(IPI_ID_SPM_SUSPEND, IPI_OPT_POLLING, &msg, SPM_D_LEN,
++		   &ack, 1);
++	symbol_put(sspm_ipi_send_sync);
++	if (ret)
++		pr_warn("mtk-spm: SSPM cmd %u failed ret=%d\n", cmd, ret);
++	else if (ack < 0)
++		pr_warn("mtk-spm: SSPM cmd %u nack=%d\n", cmd, ack);
++	return ret ?: (ack < 0 ? ack : 0);
++}
++
++static irqreturn_t mtk_spm_irq_handler(int irq, void *data)
++{
++	struct mtk_spm *s = data;
++	u32 isr;
++
++	if (!s || !s->base)
++		return IRQ_HANDLED;
++
++	isr = readl(s->base + MTK_SPM_IRQ_STA);
++	mtk_spm_smc(MTK_SIP_KERNEL_SPM_IRQ0_HANDLER, isr, 0, 0, 0);
++	return IRQ_HANDLED;
++}
++
++static int mtk_spm_suspend_valid(suspend_state_t state)
++{
++	return state == PM_SUSPEND_MEM ? 1 : 0;
++}
++
++static void mtk_spm_set_online_wfi_en(void)
++{
++	u32 mask = (u32)cpumask_bits(cpu_online_mask)[0];
++	int i;
++
++	/* ATF's suspend_ctrl defaults all MP0_CPUx_WFI_EN to 0.  PCM needs
++	 * WFI_EN=1 for the online (last) CPU, while CPUs offlined by the
++	 * suspend core must not be waited on. */
++	for (i = 0; i < 8; i++) {
++		long r = mtk_spm_smc(MTK_SIP_KERNEL_SPM_PWR_CTRL_ARGS,
++				     SPM_PWR_CTRL_SUSPEND, 179 + i,
++				     (mask >> i) & 1, 0);
++
++		if (r)
++			pr_warn("mtk-spm: set wfi_en[%d] ret=%ld\n", i, r);
++	}
++}
++
++static int mtk_spm_suspend_enter(suspend_state_t state)
++{
++	struct mtk_spm *s = spm;
++	long fw_status;
++	int ret, pmret;
++
++	if (!s)
++		return -ENODEV;
++
++	fw_status = mtk_spm_smc(MTK_SIP_KERNEL_SPM_FIRMWARE_STATUS, 0, 0, 0, 0);
++	if (fw_status < 1) {
++		pr_warn("mtk-spm: SPM firmware not ready (%ld)\n", fw_status);
++		return -ENODEV;
++	}
++
++	mtk_spm_set_online_wfi_en();
++
++	/* Arm the PCM watchdog right before handing over to firmware. */
++	mtk_spm_smc(MTK_SIP_KERNEL_SPM_ARGS, SPM_ARGS_PCM_WDT, 1,
++		    MTK_SPM_PCM_WDT_SEC, 0);
++
++	mtk_spm_gic_backup(s);
++
++	/* Tell SSPM that AP is going to suspend (vendor spm_suspend_pre_process). */
++	mtk_spm_sspm_command(SPM_SUSPEND_CMD);
++
++	ret = mtk_spm_smc(MTK_SIP_KERNEL_SPM_SUSPEND_ARGS,
++			  MTK_SPM_SUSPEND_FLAGS, MTK_SPM_SUSPEND_FLAGS1,
++			  MTK_SPM_SUSPEND_TIMER_TICKS, 0);
++	if (ret) {
++		pr_warn("mtk-spm: SPM suspend args failed ret=%d\n", ret);
++		goto out_resume;
++	}
++
++	pmret = cpu_pm_enter();
++	if (pmret) {
++		pr_warn("mtk-spm: cpu_pm_enter failed %d\n", pmret);
++		ret = pmret;
++		goto out_resume;
++	}
++	ret = cpu_suspend(MTK_SPM_SUSPEND_PSCI_STATE,
++			  mtk_psci_cpu_suspend_finisher);
++	cpu_pm_exit();
++
++out_resume:
++	/* Mirror vendor spm_suspend_post_process + GIC/CIRQ restore + WDT off. */
++	mtk_spm_sspm_command(SPM_RESUME_CMD);
++	mtk_spm_gic_restore(s);
++	mtk_spm_smc(MTK_SIP_KERNEL_SPM_ARGS, SPM_ARGS_PCM_WDT, 0, 0, 0);
++
++	return ret;
++}
++
++static const struct platform_suspend_ops mtk_spm_suspend_ops = {
++	.valid = mtk_spm_suspend_valid,
++	.enter = mtk_spm_suspend_enter,
++};
++
++static void mtk_spm_set_wake_sources(void)
++{
++	const u32 want = WAKE_SRC_KP_IRQ_B | WAKE_SRC_EINT_EVENT_B |
++			 WAKE_SRC_SYS_CIRQ_IRQ_B |
++			 WAKE_SRC_SPM_CPU_WAKEUP_EVENT;
++	long ret;
++
++	ret = mtk_spm_smc(MTK_SIP_KERNEL_SPM_PWR_CTRL_ARGS,
++			  SPM_PWR_CTRL_SUSPEND, PW_WAKE_SRC, want, 0);
++	if (ret)
++		pr_warn("mtk-spm: failed to configure wake sources ret=%ld\n",
++			ret);
++}
++
++static int __init mtk_spm_suspend_probe(void)
++{
++	struct device_node *np;
++	unsigned long irq_flags = IRQF_TRIGGER_LOW | IRQF_NO_SUSPEND;
++	struct mtk_spm *s;
++	void __iomem *topck;
++	void __iomem *apmixed;
++	void __iomem *apxgpt;
++	int ret;
++
++	if (!of_machine_is_compatible("mediatek,mt6785"))
++		return 0;
++
++	np = of_find_compatible_node(NULL, NULL, "mediatek,sleep");
++	if (!np)
++		return 0;
++
++	s = kzalloc(sizeof(*s), GFP_KERNEL);
++	if (!s) {
++		of_node_put(np);
++		return -ENOMEM;
++	}
++
++	s->base = of_iomap(np, 0);
++	s->irq = irq_of_parse_and_map(np, 0);
++	if (!s->base) {
++		pr_warn("mtk-spm: cannot map sleep base\n");
++		kfree(s);
++		of_node_put(np);
++		return -ENODEV;
++	}
++
++	if (s->irq) {
++		ret = request_irq(s->irq, mtk_spm_irq_handler, irq_flags,
++				  "SPM", s);
++		if (ret)
++			pr_warn("mtk-spm: cannot request IRQ %d: %d\n",
++				s->irq, ret);
++	}
++	of_node_put(np);
++
++	s->gicd = ioremap(GICD_PHYS, GICD_SIZE);
++	s->cirq = ioremap(CIRQ_PHYS, CIRQ_SIZE);
++	s->int_pol = ioremap(INT_POL_PHYS, INT_POL_SIZE);
++	if (s->irq) {
++		struct irq_data *d = irq_get_irq_data(s->irq);
++
++		while (d && d->parent_data)
++			d = d->parent_data;
++		if (d)
++			s->spm_hwirq = d->hwirq;
++	}
++	{
++		struct device_node *pnp;
++		int pirq;
++
++		/*
++		 * PMIC interrupts (RTC alarm and PMIC keys) are chained
++		 * through the pinctrl/EINT irq.  Use that parent GIC line as
++		 * the only SYS_CIRQ wake source.
++		 */
++		pnp = of_find_compatible_node(NULL, NULL,
++					      "mediatek,mt6785-pinctrl");
++		if (pnp) {
++			pirq = irq_of_parse_and_map(pnp, 0);
++			if (pirq) {
++				struct irq_data *d = irq_get_irq_data(pirq);
++
++				while (d && d->parent_data)
++					d = d->parent_data;
++				if (d)
++					s->pmic_hwirq = d->hwirq;
++			}
++			of_node_put(pnp);
++		}
++	}
++
++	/*
++	 * LK leaves APXGPT timer 5's interrupt enabled and pending, and SPM
++	 * treats APXGPT1_EVENT_B as a wake source: deep suspend wakes up
++	 * immediately until that stale event is cleared.  Mainline does not
++	 * use APXGPT (its clockevent is systimer@10017000), so quiesce it here
++	 * while its bus clock is still on (late_initcall runs before
++	 * clk_disable_unused()).
++	 */
++	apxgpt = ioremap(APXGPT_PHYS, 0x1000UL);
++	if (apxgpt) {
++		u32 sta;
++
++		writel(0, apxgpt + APXGPT5_CON);
++		writel(0, apxgpt + APXGPT_IRQ_EN);
++		writel(0x3f, apxgpt + APXGPT_IRQ_ACK);
++		sta = readl(apxgpt + APXGPT_IRQ_STA) & 0x3f;
++		if (sta)
++			pr_warn("mtk-spm: APXGPT IRQ still pending: 0x%x\n", sta);
++		iounmap(apxgpt);
++	}
++
++	/* Mirror the vendor clock init side effects that mainline does not
++	 * perform: keep SCP/SPM related top-level gates and PLL config in the
++	 * state expected by the LK-loaded SPM firmware. */
++	topck = ioremap(0x10000000UL, 0x1000UL);
++	if (topck) {
++		writel(readl(topck + 0x200) | 0x3ff, topck + 0x200);
++		writel(readl(topck + 0x210) | 0x11, topck + 0x210);
++		iounmap(topck);
++	}
++	apmixed = ioremap(0x1000c000UL, 0x1000UL);
++	if (apmixed) {
++		writel(readl(apmixed + 0x0c) & 0x00044440, apmixed + 0x0c);
++		writel(readl(apmixed + 0x10) & 0x00000004, apmixed + 0x10);
++		writel(readl(apmixed + 0x18) & 0xfffdffff, apmixed + 0x18);
++		iounmap(apmixed);
++	}
++
++	/* Kick the firmware selection the same way vendor spm_module_init does. */
++	mtk_spm_smc(MTK_SIP_KERNEL_SPM_ARGS, SPM_ARGS_SPMFW_IDX_KICK, 0,
++		    SPM_FIRMWARE_IDX, 0);
++	mtk_spm_set_wake_sources();
++
++	spm = s;
++	suspend_set_ops(&mtk_spm_suspend_ops);
++	pr_info("mtk-spm: MT6785 deep suspend ops registered (irq=%d pmic_hwirq=%u)\n",
++		s->irq, s->pmic_hwirq);
++	return 0;
++}
++late_initcall(mtk_spm_suspend_probe);

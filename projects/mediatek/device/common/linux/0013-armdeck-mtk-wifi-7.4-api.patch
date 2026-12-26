@@ -1,0 +1,79 @@
+--- a/drivers/misc/mediatek/connectivity/wlan/core/gen4m/os/linux/gl_init.c
++++ b/drivers/misc/mediatek/connectivity/wlan/core/gen4m/os/linux/gl_init.c
+@@ -704,19 +704,19 @@
+  */
+ static int mtk_cfg_add_key_compat(struct wiphy *wiphy,
+ 				  struct wireless_dev *wdev, int link_id,
+-				  u8 key_index, bool pairwise,
++				  u8 key_index, enum nl80211_key_type type,
+ 				  const u8 *mac_addr,
+ 				  struct key_params *params)
+ {
+ 	if (!wdev || !wdev->netdev)
+ 		return -EINVAL;
+ 	return mtk_cfg_add_key(wiphy, wdev->netdev, key_index,
+-			       pairwise, mac_addr, params);
++			       type == NL80211_KEYTYPE_PAIRWISE, mac_addr, params);
+ }
+ 
+ static int mtk_cfg_get_key_compat(struct wiphy *wiphy,
+ 				  struct wireless_dev *wdev, int link_id,
+-				  u8 key_index, bool pairwise,
++				  u8 key_index, enum nl80211_key_type type,
+ 				  const u8 *mac_addr, void *cookie,
+ 				  void (*callback)(void *cookie,
+ 						   struct key_params *))
+@@ -724,18 +724,19 @@
+ 	if (!wdev || !wdev->netdev)
+ 		return -EINVAL;
+ 	return mtk_cfg_get_key(wiphy, wdev->netdev, key_index,
+-			       pairwise, mac_addr, cookie, callback);
++			       type == NL80211_KEYTYPE_PAIRWISE, mac_addr,
++			       cookie, callback);
+ }
+ 
+ static int mtk_cfg_del_key_compat(struct wiphy *wiphy,
+ 				  struct wireless_dev *wdev, int link_id,
+-				  u8 key_index, bool pairwise,
++				  u8 key_index, enum nl80211_key_type type,
+ 				  const u8 *mac_addr)
+ {
+ 	if (!wdev || !wdev->netdev)
+ 		return -EINVAL;
+ 	return mtk_cfg_del_key(wiphy, wdev->netdev, key_index,
+-			       pairwise, mac_addr);
++			       type == NL80211_KEYTYPE_PAIRWISE, mac_addr);
+ }
+ 
+ static int mtk_cfg_set_default_key_compat(struct wiphy *wiphy,
+@@ -2873,7 +2874,7 @@
+ 	.ndo_stop = wlanStop,
+ 	.ndo_set_rx_mode = wlanSetMulticastList,
+ 	.ndo_get_stats = wlanGetStats,
+-	.ndo_do_ioctl = wlanDoIOCTL,
++	.ndo_eth_ioctl = wlanDoIOCTL,
+ 	.ndo_start_xmit = wlanHardStartXmit,
+ 	.ndo_init = wlanInit,
+ 	.ndo_uninit = wlanUninit,
+--- a/drivers/misc/mediatek/connectivity/wlan/core/gen4m/os/linux/gl_p2p.c
++++ b/drivers/misc/mediatek/connectivity/wlan/core/gen4m/os/linux/gl_p2p.c
+@@ -590,7 +590,7 @@
+ 	.ndo_set_mac_address = p2pSetMACAddress,
+ 	.ndo_set_rx_mode = p2pSetMulticastList,
+ 	.ndo_get_stats = p2pGetStats,
+-	.ndo_do_ioctl = p2pDoIOCTL,
++	.ndo_eth_ioctl = p2pDoIOCTL,
+ 	.ndo_start_xmit = p2pHardStartXmit,
+ 	/* .ndo_select_queue       = p2pSelectQueue, */
+ 	.ndo_select_queue = wlanSelectQueue,
+--- a/drivers/misc/mediatek/connectivity/wlan/core/gen4m/os/linux/gl_nan.c
++++ b/drivers/misc/mediatek/connectivity/wlan/core/gen4m/os/linux/gl_nan.c
+@@ -156,7 +156,7 @@
+ 	.ndo_stop = nanStop,
+ 	.ndo_set_rx_mode = nanSetMulticastList,
+ 	.ndo_get_stats = nanGetStats,
+-	.ndo_do_ioctl = nanDoIOCTL,
++	.ndo_eth_ioctl = nanDoIOCTL,
+ 	.ndo_start_xmit = nanHardStartXmit,
+ 	.ndo_select_queue = wlanSelectQueue,
+ 	.ndo_init = nanInit,

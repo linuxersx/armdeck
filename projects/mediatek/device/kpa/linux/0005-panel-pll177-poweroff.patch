@@ -1,0 +1,43 @@
+--- a/drivers/gpu/drm/panel/panel-sitronix-st7123p.c
++++ b/drivers/gpu/drm/panel/panel-sitronix-st7123p.c
+@@ -22,10 +22,12 @@
+  *
+  * Panel: 640x960, 4 DSI lanes, RGB888, video mode with sync pulses,
+  * PLL 177 MHz (59 MHz pixel clock, ~63.5 Hz with the vendor porches).
++ * Keep these values identical to the official BW03 LK/Android: the panel
++ * shows image retention when driven at the lower 55.777 MHz / 334 Mbps
++ * (60 Hz) mode.
+  *
+  * Note: the vendor's lcm_get_params() uses vertical front porch 280 and
+- * vertical back porch 40; that is not a typo.  Change ST7123P_CLOCK if
+- * you prefer a plain 60 Hz mode.
++ * vertical back porch 40; that is not a typo.
+  */
+ 
+ #include <linux/delay.h>
+@@ -41,8 +43,10 @@
+ #include <drm/drm_modes.h>
+ #include <drm/drm_panel.h>
+ 
+-/* 724 x 1284 x 60 Hz = 55.777 MHz. */
+-#define ST7123P_CLOCK_KHZ	55777
++/* Official BW03: PLL 177 MHz -> 354 Mbps/lane -> 59 MHz pixel clock.
++ * 724 x 1284 x 59 MHz = ~63.5 Hz (same as the stock LK/Android).
++ */
++#define ST7123P_CLOCK_KHZ	59000
+ 
+ struct st7123p_init_cmd {
+ 	u8 cmd;
+@@ -268,10 +272,12 @@
+ 
+ static void st7123p_power_off(struct st7123p_panel *ctx)
+ {
++	/* Official LK: assert reset, wait 20 ms, then cut the rails. */
+ 	if (ctx->reset)
+ 		gpiod_set_value_cansleep(ctx->reset, 1);
+ 	if (ctx->enable)
+ 		gpiod_set_value_cansleep(ctx->enable, 0);
++	msleep(20);
+ 
+ 	if (ctx->avee)
+ 		regulator_disable(ctx->avee);

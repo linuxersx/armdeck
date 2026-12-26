@@ -1,0 +1,15 @@
+[Unit]
+Description=ArmDeck data partition init (btrfs subvolumes + home seed)
+DefaultDependencies=no
+After=local-fs-pre.target systemd-udev-settle.service
+Before=local-fs.target
+ConditionPathExists=!/var/lib/armdeck/data-init.done
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/armdeck-data-init
+RemainAfterExit=yes
+TimeoutStartSec=300
+
+[Install]
+WantedBy=sysinit.target

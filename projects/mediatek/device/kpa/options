@@ -1,0 +1,6 @@
+# Konkr Pocket Advance (KPA)
+DEVICE=kpa
+DEVICE_NAME="Konkr KPA Controller"
+LK_BOARD_ID=2
+DTB=mt6785-kpa-pocket-advance.dtb
+BOOTARGS="fbcon=rotate:1 mediatek_drm.fbdev_delay_ms=500"

@@ -1,0 +1,31 @@
+# AYANEO Pocket Air Mini (MTK6785) — ArmDeck InputPlumber config
+#
+# 合并后的单个输入设备：mtk-gamepad 驱动同时上报
+#   A/B/X/Y、十字键、TL/TR、Select/Start/Home、LC/RC/EQ、L3/R3
+#   + 两个 ADC 摇杆 + ABS_BRAKE/GAS 扳机。
+# 驱动已经把摇杆归一化成 -32767..32767（Y 轴标准方向），
+# capability map 用 airmini（kpa1 按钮 + 摇杆/扳机）。
+version: 1
+kind: CompositeDevice
+name: AYANEO Pocket Air Mini
+
+options:
+  auto_manage: true
+
+matches:
+  - udev:
+      sys_path: /sys/firmware/devicetree/base
+      attributes:
+        - name: compatible
+          value: ayaneo,pocketair-mini
+
+source_devices:
+  - group: gamepad
+    capability_map_id: airmini
+    evdev:
+      name: APAMINI Controller
+      phys_path: mtk-gamepad/input0
+      handler: event*
+
+target_devices:
+  - deck-uhid

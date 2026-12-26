@@ -1,0 +1,35 @@
+From: ArmDeck <armdeck@local>
+Subject: [PATCH] power: supply: qcom_battmgr: advertise PD SPR AVS USB types
+
+Newer kernels define POWER_SUPPLY_USB_TYPE_PD_SPR_AVS (9) and
+POWER_SUPPLY_USB_TYPE_PD_PPS_SPR_AVS (10), and SM8750 charger firmware
+reports type 9 for PD 3.1 SPR AVS chargers. The qcom_battmgr usb_types
+bitmaps were not updated, so reading usb_type logs a warning on every
+sysfs/uevent access:
+
+  power_supply qcom-battmgr-usb: driver reporting unavailable enum value 9
+
+Advertise both new types in sc8280xp and sm8350 USB power supply
+descriptors.
+
+---
+--- a/drivers/power/supply/qcom_battmgr.c
++++ b/drivers/power/supply/qcom_battmgr.c
+@@ -1063,6 +1063,8 @@
+ 		     BIT(POWER_SUPPLY_USB_TYPE_PD)      |
+ 		     BIT(POWER_SUPPLY_USB_TYPE_PD_DRP)  |
+ 		     BIT(POWER_SUPPLY_USB_TYPE_PD_PPS)  |
++		     BIT(POWER_SUPPLY_USB_TYPE_PD_SPR_AVS) |
++		     BIT(POWER_SUPPLY_USB_TYPE_PD_PPS_SPR_AVS) |
+ 		     BIT(POWER_SUPPLY_USB_TYPE_APPLE_BRICK_ID),
+ };
+ 
+@@ -1091,6 +1093,8 @@
+ 		     BIT(POWER_SUPPLY_USB_TYPE_PD)      |
+ 		     BIT(POWER_SUPPLY_USB_TYPE_PD_DRP)  |
+ 		     BIT(POWER_SUPPLY_USB_TYPE_PD_PPS)  |
++		     BIT(POWER_SUPPLY_USB_TYPE_PD_SPR_AVS) |
++		     BIT(POWER_SUPPLY_USB_TYPE_PD_PPS_SPR_AVS) |
+ 		     BIT(POWER_SUPPLY_USB_TYPE_APPLE_BRICK_ID),
+ };
+ 

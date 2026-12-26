@@ -1,0 +1,7 @@
+#!/bin/bash
+# armdeck-osp — 旧版 Steam 客户端调用的别名（不带 --device），因此 SD 卡槽必须在这里写死。
+#
+# 原版（pocknix）这里写的是 /dev/mmcblk0，但本机（AYANEO Pocket Ace）的
+# /dev/mmcblk0 是内置存储 —— 上面装着 ARMDECKSYS 与引导分区，绝不可格式化。
+# 因此改用 mmcblk1（SD 卡槽），并依赖 format-device.sh 再做一次系统盘保护。
+exec pkexec /usr/lib/hwsupport/format-device.sh --device /dev/mmcblk1 "$@"

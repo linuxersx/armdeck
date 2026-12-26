@@ -1,0 +1,12 @@
+[Unit]
+Description=ArmDeck early GPU setup (platform-aware)
+After=local-fs.target
+Before=armdeck-picker.service sddm.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/bin/armdeck-gpu-setup --early
+
+[Install]
+WantedBy=multi-user.target

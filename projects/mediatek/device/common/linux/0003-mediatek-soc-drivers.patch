@@ -1,0 +1,67 @@
+diff --git a/drivers/mmc/core/block.c b/drivers/mmc/core/block.c
+index e760d13..a7e19b3 100644
+--- a/drivers/mmc/core/block.c
++++ b/drivers/mmc/core/block.c
+@@ -2949,6 +2949,13 @@ static int mmc_blk_alloc_parts(struct mmc_card *card, struct mmc_blk_data *md)
+ 		return 0;
+ 
+ 	for (idx = 0; idx < card->nr_parts; idx++) {
++		/* Some eMMCs hang when switching to the boot/RPMB partition.
++		 * Hiding those block devices also stops udev from probing them. */
++		if (mmc_card_no_boot_partitions(card) &&
++		    (card->part[idx].area_type &
++		     (MMC_BLK_DATA_AREA_BOOT | MMC_BLK_DATA_AREA_RPMB)))
++			continue;
++
+ 		if (card->part[idx].area_type & MMC_BLK_DATA_AREA_RPMB) {
+ 			/*
+ 			 * RPMB partitions does not provide block access, they
+diff --git a/drivers/mmc/core/card.h b/drivers/mmc/core/card.h
+index 1d6ac71..b44a0ec 100644
+--- a/drivers/mmc/core/card.h
++++ b/drivers/mmc/core/card.h
+@@ -296,6 +296,11 @@ static inline int mmc_card_broken_cache_flush(const struct mmc_card *c)
+ 	return c->quirks & MMC_QUIRK_BROKEN_CACHE_FLUSH;
+ }
+ 
++static inline int mmc_card_no_boot_partitions(const struct mmc_card *c)
++{
++	return c->quirks & MMC_QUIRK_NO_BOOT_PARTITIONS;
++}
++
+ 
+ static inline int mmc_card_broken_sd_poweroff_notify(const struct mmc_card *c)
+ {
+diff --git a/drivers/mmc/core/quirks.h b/drivers/mmc/core/quirks.h
+index ae3ece8..dc75d98 100644
+--- a/drivers/mmc/core/quirks.h
++++ b/drivers/mmc/core/quirks.h
+@@ -146,6 +146,16 @@ static const struct mmc_fixup __maybe_unused mmc_blk_fixups[] = {
+ 	MMC_FIXUP("Q2J54A", CID_MANFID_MICRON, 0x014e, add_quirk_mmc,
+ 		  MMC_QUIRK_TRIM_BROKEN | MMC_QUIRK_BROKEN_CACHE_FLUSH),
+ 
++	/*
++	 * Air Mini / Konkr 11S000 eMMC: switching to the boot or RPMB
++	 * partition hangs the card (CMD6 PART_CONFIG never completes), and
++	 * the cache flush CMD6 can also wedge it.  Linux does not need the
++	 * boot/RPMB block devices, so hide them and skip cache flushes.
++	 */
++	MMC_FIXUP("11S000", 0x2f, CID_OEMID_ANY, add_quirk_mmc,
++		  MMC_QUIRK_BROKEN_CACHE_FLUSH |
++		  MMC_QUIRK_NO_BOOT_PARTITIONS),
++
+ 	/*
+ 	 * Kingston EMMC04G-M627 advertises TRIM but it does not seems to
+ 	 * support being used to offload WRITE_ZEROES.
+diff --git a/include/linux/mmc/card.h b/include/linux/mmc/card.h
+index 9dc4750..fca8f27 100644
+--- a/include/linux/mmc/card.h
++++ b/include/linux/mmc/card.h
+@@ -331,6 +331,7 @@ struct mmc_card {
+ #define MMC_QUIRK_NO_UHS_DDR50_TUNING	(1<<18) /* Disable DDR50 tuning */
+ #define MMC_QUIRK_BROKEN_MDT    (1<<19) /* Wrong manufacturing year */
+ #define MMC_QUIRK_FIXED_SECURE_ERASE_TRIM_TIME	(1<<20) /* Secure erase/trim time is fixed regardless of size */
++#define MMC_QUIRK_NO_BOOT_PARTITIONS	(1<<21) /* Do not expose eMMC boot/RPMB partitions */
+ 
+ 	bool			written_flag;	/* Indicates eMMC has been written since power on */
+ 	bool			reenable_cmdq;	/* Re-enable Command Queue */

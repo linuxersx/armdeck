@@ -1,0 +1,129 @@
+#!/bin/sh
+# Safety net for a dead CONNSYS power domain.
+#
+# The real fix for KPA WiFi loss is the DTS change that keeps CONN out of
+# genpd (see docs/56-kpa-conn-genpd-sync.md).  This service is the belt: if
+# CONN is still powered off for ~30s while WiFi is supposed to be up, recover
+# it.  Recovery options, in order:
+#
+#   1. vendor whole-chip reset via /proc/driver/wmt_dbg (command 0x6), if the
+#      running kernel exposes it;
+#   2. clean reboot (`systemctl reboot`, warm).  This is the only reliable
+#      path on the current kernel: reloading the WMT modules is blocked by
+#      bt_drv_6785 (its refcount is held by a non-module object), and
+#      `echo 0/1 >/dev/wmtWifi` cannot power-cycle CONN while the BT function
+#      is on.
+#
+# Reboot is rate-limited so a permanently broken config cannot loop.
+#
+# Config: /etc/armdeck-conn-recover.conf
+#   AUTO_REBOOT=1        # 0 = only log, never reboot
+#   REBOOT_DELAY=30      # seconds between decision and reboot
+#   REBOOT_GUARD=600     # do not auto-reboot more often than this
+# Opt out entirely:  touch /etc/armdeck-conn-recover.disabled
+set -u
+
+# This service is an MTK/CONNSYS safety net.  On Qualcomm platforms there is
+# no pg_conn, but polling clk_summary every 10s still runs
+# clk_pm_runtime_get_all(), which runtime-resumes MDSS and wakes the display
+# power domain while the screen is off.  Exit early on non-MTK devices.
+if tr -d '\000' < /sys/firmware/devicetree/base/compatible 2>/dev/null | grep -q 'qcom,'; then
+    exit 0
+fi
+
+LOG=/var/log/armdeck-conn-recover.log
+STAMP=/var/lib/armdeck/conn-recover.last-reboot
+CONF=/etc/armdeck-conn-recover.conf
+WMT_INIT=/usr/lib/firmware/wmt_init
+
+AUTO_REBOOT=0
+REBOOT_DELAY=30
+REBOOT_GUARD=600
+[ -r "$CONF" ] && . "$CONF"
+
+log() {
+    echo "$(date '+%F %T') $*" >> "$LOG" 2>/dev/null || true
+    echo "[armdeck-conn-recover] $*" > /dev/kmsg 2>/dev/null || true
+}
+
+mkdir -p /var/log /var/lib/armdeck /run 2>/dev/null || true
+if [ -f "$LOG" ]; then
+    tail -n 200 "$LOG" > "$LOG.new" 2>/dev/null && mv "$LOG.new" "$LOG"
+fi
+
+conn_powered() {
+    v=$(awk '$1 == "pg_conn" { print $9 }' /sys/kernel/debug/clk/clk_summary 2>/dev/null)
+    # Non-MTK platforms (Qualcomm Odin etc.) have no pg_conn; this service is
+    # an MTK/CONNSYS safety net only, so treat them as healthy/no-op.
+    [ -z "$v" ] && return 0
+    [ "$v" = "Y" ]
+}
+
+wifi_should_be_on() {
+    [ -e "$WMT_INIT" ] || return 1
+    [ -e /sys/class/net/wlan0 ] || return 1
+    [ -e /etc/armdeck-conn-recover.disabled ] && return 1
+    command -v nmcli >/dev/null 2>&1 || return 0
+    [ "$(nmcli radio wifi 2>/dev/null)" != "disabled" ] || return 1
+    return 0
+}
+
+vendor_chip_reset() {
+    [ -w /proc/driver/wmt_dbg ] || return 1
+    log "trying vendor whole-chip reset via /proc/driver/wmt_dbg"
+    echo 0xDB9DB9 > /proc/driver/wmt_dbg 2>/dev/null || return 1
+    echo "6 0 0" > /proc/driver/wmt_dbg 2>/dev/null || return 1
+    i=0
+    while [ "$i" -lt 20 ]; do
+        conn_powered && { log "vendor chip reset OK"; return 0; }
+        sleep 0.5
+        i=$((i + 1))
+    done
+    return 1
+}
+
+maybe_reboot() {
+    [ "$AUTO_REBOOT" = 1 ] || { log "AUTO_REBOOT=0, leaving CONN off"; return 1; }
+    now=$(date +%s)
+    last=0
+    [ -r "$STAMP" ] && last=$(cat "$STAMP" 2>/dev/null || echo 0)
+    if [ $((now - last)) -lt "$REBOOT_GUARD" ]; then
+        log "CONN still off, but a reboot was already done $((now - last))s ago;" \
+            "not rebooting again (guard=${REBOOT_GUARD}s)"
+        return 1
+    fi
+    echo "$now" > "$STAMP" 2>/dev/null || true
+    log "CONN still off; rebooting in ${REBOOT_DELAY}s to restore WiFi"
+    sleep "$REBOOT_DELAY"
+    systemctl reboot
+    return 0
+}
+
+recover() {
+    log "CONN powered off while WiFi should be up"
+    vendor_chip_reset && return 0
+    maybe_reboot
+}
+
+if [ "${1:-}" = "--force" ]; then
+    recover
+    exit $?
+fi
+
+fails=0
+while :; do
+    sleep 10
+    wifi_should_be_on || { fails=0; continue; }
+    [ -r /sys/kernel/debug/clk/clk_summary ] || continue
+    if conn_powered; then
+        fails=0
+        continue
+    fi
+    fails=$((fails + 1))
+    log "CONN off (check $fails/3)"
+    if [ "$fails" -ge 3 ]; then
+        recover || true
+        fails=0
+        sleep 60
+    fi
+done

@@ -1,0 +1,7 @@
+[Desktop Entry]
+Encoding=UTF-8
+Name=Steam Big Picture (X11)
+Comment=Steam Big Picture on sway + XWayland (no gamescope)
+Exec=/usr/local/bin/steam-bigpicture-session
+Type=Application
+DesktopNames=steam

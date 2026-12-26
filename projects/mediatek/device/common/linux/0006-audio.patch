@@ -1,0 +1,50 @@
+diff --git a/sound/soc/codecs/mt6359.c b/sound/soc/codecs/mt6359.c
+index cbbf81c..f3c3bfe 100644
+--- a/sound/soc/codecs/mt6359.c
++++ b/sound/soc/codecs/mt6359.c
+@@ -374,6 +374,7 @@ static int mt6359_put_volsw(struct snd_kcontrol *kcontrol,
+ 	unsigned int reg = 0;
+ 	int index = ucontrol->value.integer.value[0];
+ 	int orig_gain[2], new_gain[2];
++	struct snd_ctl_elem_value val = *ucontrol;
+ 	int ret;
+ 
+ 	switch (mc->reg) {
+@@ -401,7 +402,21 @@ static int mt6359_put_volsw(struct snd_kcontrol *kcontrol,
+ 		return -EINVAL;
+ 	}
+ 
+-	ret = snd_soc_put_volsw(kcontrol, ucontrol);
++	/*
++	 * The MT6359 headphone gain field is inverted relative to the ALSA
++	 * TLV: hardware 0 is the loudest setting and 0x12 is the quietest.
++	 * Expose a normal 0..0x12 gain control so userspace volume curves
++	 * (PipeWire/WirePlumber) are monotonic.
++	 */
++	if (mc->reg == MT6359_ZCD_CON2) {
++		val.value.integer.value[0] =
++			mc->max - val.value.integer.value[0];
++		if (snd_soc_volsw_is_stereo(mc))
++			val.value.integer.value[1] =
++				mc->max - val.value.integer.value[1];
++	}
++
++	ret = snd_soc_put_volsw(kcontrol, &val);
+ 	if (ret < 0)
+ 		return ret;
+ 
+@@ -474,10 +489,12 @@ static int mt6359_get_playback_volsw(struct snd_kcontrol *kcontrol,
+ 
+ 	switch (mc->reg) {
+ 	case MT6359_ZCD_CON2:
++		/* Hardware headphone gain is inverted: 0 = loudest,
++		 * 0x12 = quietest.  Present it as a normal gain. */
+ 		ucontrol->value.integer.value[0] =
+-			priv->ana_gain[AUDIO_ANALOG_VOLUME_HPOUTL];
++			mc->max - priv->ana_gain[AUDIO_ANALOG_VOLUME_HPOUTL];
+ 		ucontrol->value.integer.value[1] =
+-			priv->ana_gain[AUDIO_ANALOG_VOLUME_HPOUTR];
++			mc->max - priv->ana_gain[AUDIO_ANALOG_VOLUME_HPOUTR];
+ 		break;
+ 	case MT6359_ZCD_CON1:
+ 		ucontrol->value.integer.value[0] =

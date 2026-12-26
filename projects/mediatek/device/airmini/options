@@ -1,0 +1,6 @@
+# AYANEO Pocket Air Mini
+DEVICE=airmini
+DEVICE_NAME="APAMINI Controller"
+LK_BOARD_ID=1
+DTB=mt6785-ayaneo-pocketair-mini.dtb
+BOOTARGS="fbcon=rotate:0 gpio_keys.layout=1"

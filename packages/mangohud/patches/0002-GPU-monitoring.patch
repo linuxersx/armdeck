@@ -1,0 +1,26 @@
+diff --git a/src/gpu_fdinfo.cpp b/src/gpu_fdinfo.cpp
+index c4d63f5..108de6f 100644
+--- a/src/gpu_fdinfo.cpp
++++ b/src/gpu_fdinfo.cpp
+@@ -655,7 +655,20 @@ float GPU_fdinfo::amdgpu_helper_get_proc_vram() {
+ }
+ 
+ void GPU_fdinfo::init_kgsl() {
+-    const std::string sys_path = "/sys/class/kgsl/kgsl-3d0";
++    // Different Qualcomm generations expose GPU frequency through either
++    // the legacy kgsl class node or the generic devfreq node.
++    std::string sys_path = "/sys/class/kgsl/kgsl-3d0";
++    for (const char* candidate : {
++             "/sys/class/kgsl/kgsl-3d0",
++             "/sys/class/devfreq/5900000.gpu",
++             "/sys/class/devfreq/3d00000.gpu",
++         }) {
++        std::error_code ec;
++        if (fs::exists(candidate, ec) && !ec) {
++            sys_path = candidate;
++            break;
++        }
++    }
+ 
+     try {
+         if (!fs::exists(sys_path)) {

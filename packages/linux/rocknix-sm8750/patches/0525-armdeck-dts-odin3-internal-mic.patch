@@ -1,0 +1,27 @@
+--- a/arch/arm64/boot/dts/qcom/cq8725s-ayn-common.dtsi
++++ b/arch/arm64/boot/dts/qcom/cq8725s-ayn-common.dtsi
+@@ -140,11 +140,22 @@
+ 		assigned-clock-rates = <1536000>;
+ 
+ 		model = "SM8750-AYN";
+-		audio-routing = 
++		/* Odin3 内置麦克风接 WCD939x DMIC3（经 SWR2 送到 TX macro）；
++		 * Odin3 internal mic connects to WCD939x DMIC3 (via SWR2 to TX macro);
++		 * wcd939x 驱动没有 DMIC 输入 widget，需要机器卡声明 Internal Mic
++		 * the wcd939x driver has no DMIC input widget, so the machine card must declare Internal Mic
++		 * 并补上偏置与到 TX SWR_INPUT6 的路由，否则 DAPM 不给 DMIC3 上电。
++		 * and add the bias and route to TX SWR_INPUT6, otherwise DAPM won't power DMIC3.
++		 */
++		widgets = "Microphone", "Internal Mic";
++		audio-routing =
+ 				"IN1_HPHL", "HPHL_OUT",
+ 				"IN2_HPHR", "HPHR_OUT",
+ 				"AMIC2", "MIC BIAS2",
+-				"TX SWR_INPUT1", "ADC2_OUTPUT";
++				"TX SWR_INPUT1", "ADC2_OUTPUT",
++				"DMIC3", "Internal Mic",
++				"DMIC3", "MIC BIAS3",
++				"TX SWR_INPUT6", "DMIC3_OUTPUT";
+ 
+ 		spk-i2s-dai-link {
+ 			link-name = "Secondary MI2S Playback";

@@ -1,0 +1,2 @@
+# Odin3 Portal 等需要亮度校准的机型由 helper 处理，避免 Steam 直接写 sysfs。
+ACTION=="add|change", SUBSYSTEM=="backlight", KERNEL=="*", RUN+="/usr/libexec/armdeck-backlight-acl %k"

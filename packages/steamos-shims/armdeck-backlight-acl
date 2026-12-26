@@ -1,0 +1,10 @@
+#!/bin/sh
+# Odin3 Portal 亮度需要校准，撤销直接写权限，强制 Steam 走 steamos-priv-write。
+name="$1"
+[ -n "$name" ] || exit 0
+compat="$(tr '\0' ' ' < /sys/firmware/devicetree/base/compatible 2>/dev/null || true)"
+case "$compat" in
+    *ayn,odin3portal*)
+        chmod 0644 "/sys/class/backlight/$name/brightness" 2>/dev/null || true
+        ;;
+esac

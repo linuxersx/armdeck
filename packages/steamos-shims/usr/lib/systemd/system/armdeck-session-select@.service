@@ -1,0 +1,9 @@
+# ArmDeck 会话切换（Steam SessionManagement1 / steamos-session-select 触发）。
+# 以 root 运行在 system.slice，独立于当前图形会话：切换动作会停止/重启 SDDM，
+# 若跑在会话 cgroup 里就会被自己杀掉。实例名（%i）是 picker | gamescope | plasma | <session-id>。
+[Unit]
+Description=ArmDeck session switch to %i
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/armdeck-session-select %i

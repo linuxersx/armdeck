@@ -1,0 +1,122 @@
+#!/bin/sh
+# 监控 USB adb 健康状态，并在设备端链路掉线时做安全的 soft_connect 重连。
+#
+# 仍然不重建整个 gadget、不重启 adbd、不重启设备：
+#   - 正常刚插上，adbd 退出由 armdeck-adbd 自己的 soft_reset_adb 处理；
+#   - 这里只在 adbd/ep1/UDC 绑定都正常、但 UDC 不再 configured 时，
+#     对 UDC 做一次 soft_connect disconnect/connect（等价重新插一次 USB，
+#     实测不会让 adbd offline）；
+#   - 主机侧 adb server 假死（USB 仍是 configured 但 adb devices 为空）
+#     设备端无法感知，由主机侧 tools/adb-recover.sh 处理；
+#   - KPA 上 mtu3 重建整个 gadget/UDC 有卡死风险，所以绝不 teardown/rebind。
+set -u
+
+LOG=/var/log/armdeck-adbd-watch.log
+G=/sys/kernel/config/usb_gadget/armdeck
+FFS=/dev/usb-ffs/adb
+
+log() {
+    echo "$(date '+%F %T') $*" >> "$LOG" 2>/dev/null || true
+    echo "[armdeck-adbd-watch] $*" > /dev/kmsg 2>/dev/null || true
+}
+
+mkdir -p /var/log 2>/dev/null || true
+if [ -f "$LOG" ]; then
+    tail -n 200 "$LOG" > "$LOG.new" 2>/dev/null && mv "$LOG.new" "$LOG"
+fi
+
+udc=""
+i=0
+while [ "$i" -lt 60 ]; do
+    udc="$(ls /sys/class/udc 2>/dev/null | head -1)"
+    [ -n "$udc" ] && break
+    sleep 1
+    i=$((i + 1))
+done
+[ -n "$udc" ] || { log "no UDC found"; exit 0; }
+statef="/sys/class/udc/$udc/state"
+softf="/sys/class/udc/$udc/soft_connect"
+
+sleep 15
+log "watching $statef initial=$(cat "$statef" 2>/dev/null || echo unknown)"
+
+last_report=""
+last_idle=""
+tick=0
+fails=0
+last_recover=0
+
+# 软重连只动 UDC 的 soft_connect 开关，不重建 FunctionFS/gadget。
+soft_reconnect() {
+    now=$(date +%s 2>/dev/null || echo 0)
+    if [ $((now - last_recover)) -lt 60 ]; then
+        return 1
+    fi
+    last_recover="$now"
+    log "soft reconnect UDC $udc (state=$(cat "$statef" 2>/dev/null || echo unknown))"
+    echo disconnect > "$softf" 2>/dev/null || return 1
+    sleep 1
+    echo connect > "$softf" 2>/dev/null || return 1
+    return 0
+}
+
+while :; do
+    sleep 10
+    cur="$(cat "$statef" 2>/dev/null || echo unknown)"
+    bound="$(cat "$G/UDC" 2>/dev/null || true)"
+    adbd_pid="$(pidof adbd 2>/dev/null || true)"
+    ep1=no
+    [ -e "$FFS/ep1" ] && ep1=yes
+
+    # 注意：这些赋值必须各自独立。以前用反斜杠续行写多词赋值，第二个
+    # "ep1=..." 会被 bash 当成命令名，set -u 后直接让看门狗退出重启。
+    state="adbd=${adbd_pid:-none} ep1=$ep1 udc=${bound:-none} state=$cur"
+
+    if [ -n "$adbd_pid" ] && [ "$ep1" = yes ] && [ "$bound" = "$udc" ]; then
+        if [ "$cur" = configured ]; then
+            if [ -n "$last_report" ]; then
+                log "adb healthy again (state=configured)"
+                last_report=""
+            fi
+            last_idle=""
+            tick=0
+            fails=0
+            continue
+        fi
+        if [ "$cur" = suspended ]; then
+            # 主机 USB 选择性挂起，设备端正常；不要在这个状态下发 soft_connect。
+            if [ "$state" != "$last_idle" ]; then
+                log "adb idle/suspended (host USB suspended)"
+                last_idle="$state"
+            fi
+            tick=0
+            fails=0
+            continue
+        fi
+    fi
+
+    tick=$((tick + 1))
+    # 状态变化时立即报，之后每 30s（3 tick）报一次。
+    if [ "$state" != "$last_report" ] || [ "$tick" -ge 3 ]; then
+        if [ -n "$adbd_pid" ] && [ "$ep1" = yes ] && [ "$bound" = "$udc" ]; then
+            log "adb not enumerated: $state; waiting for host/reconnect"
+        else
+            log "adb unhealthy: $state; waiting for armdeck-adbd recovery"
+        fi
+        last_report="$state"
+        tick=0
+    fi
+
+    # 只有设备侧 adbd/ep1 都活着、UDC 仍绑定，只是状态没到 configured
+    # （不是 suspended）时，连续 3 次失败（约 30s）后做一次软重连。
+    if [ -n "$adbd_pid" ] && [ "$ep1" = yes ] && [ "$bound" = "$udc" ]; then
+        fails=$((fails + 1))
+        if [ "$fails" -ge 3 ]; then
+            if soft_reconnect; then
+                fails=0
+            fi
+        fi
+    else
+        fails=0
+    fi
+done

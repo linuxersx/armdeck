@@ -1,0 +1,117 @@
+diff --git a/drivers/bluetooth/hci_vhci.c b/drivers/bluetooth/hci_vhci.c
+index eddb32b..1c65b15 100644
+--- a/drivers/bluetooth/hci_vhci.c
++++ b/drivers/bluetooth/hci_vhci.c
+@@ -31,6 +31,11 @@
+ 
+ static bool amp;
+ 
++/* MTK connsys: Synchronization Train bit is advertised but the command is
++ * rejected; mask the feature so the kernel and userspace skip it. */
++static bool broken_sync_train;
++static bool broken_le_supported_commands;
++
+ struct vhci_data {
+ 	struct hci_dev *hdev;
+ 
+@@ -450,6 +455,12 @@ static int __vhci_create_device(struct vhci_data *data, __u8 opcode)
+ 	hci_set_quirk(hdev, HCI_QUIRK_NON_PERSISTENT_SETUP);
+ 	hci_set_quirk(hdev, HCI_QUIRK_SYNC_FLOWCTL_SUPPORTED);
+ 
++	if (broken_sync_train)
++		hci_set_quirk(hdev, HCI_QUIRK_BROKEN_SYNC_TRAIN);
++
++	if (broken_le_supported_commands)
++		hci_set_quirk(hdev, HCI_QUIRK_BROKEN_LE_SUPPORTED_COMMANDS);
++
+ 	/* bit 6 is for external configuration */
+ 	if (opcode & 0x40)
+ 		hci_set_quirk(hdev, HCI_QUIRK_EXTERNAL_CONFIG);
+@@ -727,6 +738,14 @@ module_misc_device(vhci_miscdev);
+ module_param(amp, bool, 0644);
+ MODULE_PARM_DESC(amp, "Create AMP controller device");
+ 
++module_param(broken_sync_train, bool, 0644);
++MODULE_PARM_DESC(broken_sync_train,
++		 "Mask LMP Synchronization Train (MTK connsys rejects 0x0c77)");
++
++module_param(broken_le_supported_commands, bool, 0644);
++MODULE_PARM_DESC(broken_le_supported_commands,
++		 "Force LE event bits (MTK connsys reports octet 26/27 as zero)");
++
+ MODULE_AUTHOR("Marcel Holtmann <marcel@holtmann.org>");
+ MODULE_DESCRIPTION("Bluetooth virtual HCI driver ver " VERSION);
+ MODULE_VERSION(VERSION);
+diff --git a/include/net/bluetooth/hci.h b/include/net/bluetooth/hci.h
+index 1641d87..c145c5a 100644
+--- a/include/net/bluetooth/hci.h
++++ b/include/net/bluetooth/hci.h
+@@ -375,6 +375,26 @@ enum {
+ 	 */
+ 	HCI_QUIRK_BROKEN_READ_PAGE_SCAN_TYPE,
+ 
++	/* When this quirk is set, the LMP Synchronization Train capability
++	 * (Extended Features page 2, bit 2) is masked.  Some controllers
++	 * (e.g. MTK connsys) advertise the capability but reject
++	 * HCI_OP_READ_SYNC_TRAIN_PARAMS with an error, which aborts the
++	 * whole controller init sequence.
++	 *
++	 * This quirk must be set before hci_register_dev is called.
++	 */
++	HCI_QUIRK_BROKEN_SYNC_TRAIN,
++
++	/* Some controllers (e.g. MTK connsys behind hci_vhci) report
++	 * octets 26/27 of Read Local Supported Commands as zero even though
++	 * they support LE scanning and connections.  The kernel then omits
++	 * LE Advertising Report from LE Set Event Mask and scanning silently
++	 * returns no results.  This quirk forces those event bits on.
++	 *
++	 * Must be set before hci_register_dev().
++	 */
++	HCI_QUIRK_BROKEN_LE_SUPPORTED_COMMANDS,
++
+ 	__HCI_NUM_QUIRKS,
+ };
+ 
+diff --git a/net/bluetooth/hci_event.c b/net/bluetooth/hci_event.c
+index 2f5e21f..76f6619 100644
+--- a/net/bluetooth/hci_event.c
++++ b/net/bluetooth/hci_event.c
+@@ -924,6 +924,15 @@ static u8 hci_cc_read_local_ext_features(struct hci_dev *hdev, void *data,
+ 	if (rp->page < HCI_MAX_PAGES)
+ 		memcpy(hdev->features[rp->page], rp->features, 8);
+ 
++	/* MTK connsys advertises Synchronization Train but rejects
++	 * HCI_OP_READ_SYNC_TRAIN_PARAMS.  Mask only that bit so that the
++	 * init sequence skips the command; the rest of page 2 (Secure
++	 * Connections, CPB) stays intact.
++	 */
++	if (rp->page == 2 &&
++	    hci_test_quirk(hdev, HCI_QUIRK_BROKEN_SYNC_TRAIN))
++		hdev->features[2][0] &= ~LMP_SYNC_TRAIN;
++
+ 	return rp->status;
+ }
+ 
+diff --git a/net/bluetooth/hci_sync.c b/net/bluetooth/hci_sync.c
+index a92a818..12c1aad 100644
+--- a/net/bluetooth/hci_sync.c
++++ b/net/bluetooth/hci_sync.c
+@@ -4600,6 +4600,17 @@ static int hci_le_set_event_mask_sync(struct hci_dev *hdev)
+ 	if (le_sci_capable(hdev))
+ 		events[6] |= 0x40;	/* LE Connection Rate Change event */
+ 
++	/* MTK connsys reports octet 26/27 of Read Local Supported Commands
++	 * as zero even though LE scan/connection work.  Without these bits
++	 * the controller is told not to send advertising reports, so scans
++	 * return nothing.  Force the four basic LE events on.
++	 */
++	if (hci_test_quirk(hdev, HCI_QUIRK_BROKEN_LE_SUPPORTED_COMMANDS))
++		events[0] |= 0x0f;	/* conn complete / adv report /
++					 * conn update complete / read remote
++					 * features complete
++					 */
++
+ 	return __hci_cmd_sync_status(hdev, HCI_OP_LE_SET_EVENT_MASK,
+ 				     sizeof(events), events, HCI_CMD_TIMEOUT);
+ }

@@ -1,0 +1,175 @@
+#!/bin/sh
+# 首启解包预置的 Steam 客户端。
+#
+# 客户端以 zstd bundle 的形式放在只读 rootfs 里，等数据分区扩容完成后再
+# 解包到用户 home，避免把 2.5 GiB 客户端树塞进 p3 种子。
+set -eu
+
+BUNDLE=/usr/share/steam/steam-arm64-client.tar.zst
+MARKER=/var/lib/armdeck/steam-unpack.done
+
+[ -f "$BUNDLE" ] || { echo "armdeck-steam-unpack: 没有 bundle，跳过"; exit 0; }
+
+HOME_DIR="$(getent passwd armdeck | cut -d: -f6)"
+[ -n "$HOME_DIR" ] || HOME_DIR=/home/armdeck
+STEAM="$HOME_DIR/.local/share/Steam"
+
+# 已经解包过（或已有真实安装）时不覆盖用户数据。
+if [ -x "$STEAM/steamrtarm64/steam" ]; then
+    mkdir -p "$(dirname "$MARKER")"
+    : > "$MARKER"
+    exit 0
+fi
+
+echo "armdeck-steam-unpack: 解包 $(basename "$BUNDLE") -> $HOME_DIR"
+mkdir -p "$HOME_DIR"
+
+# 首启画面提示：旋转优先复用 initramfs 写入 /run/armdeck-splash-rotate 的
+# 决定；没有时按 fbcon + framebuffer 方向兜底。KPA（fbcon rotate=0 但
+# 面板竖屏）也能保持横屏，不会在解包阶段突然变成竖屏。
+splash_rotate=0
+if [ -r /run/armdeck-splash-rotate ]; then
+    r=$(cat /run/armdeck-splash-rotate 2>/dev/null || true)
+    case "$r" in
+        0|1|2|3) splash_rotate=$r ;;
+    esac
+else
+    r=$(cat /sys/class/graphics/fbcon/rotate 2>/dev/null || true)
+    case "$r" in
+        1|2|3) splash_rotate=$r ;;
+        *)
+            sz=$(cat /sys/class/graphics/fb0/virtual_size 2>/dev/null || true)
+            w=${sz%,*}
+            h=${sz#*,}
+            if [ -n "$w" ] && [ -n "$h" ] && [ "$h" -gt "$w" ] 2>/dev/null; then
+                splash_rotate=1
+            fi
+            ;;
+    esac
+fi
+
+say() {
+    [ -e /dev/fb0 ] || return 0
+    [ -x /usr/bin/splashdraw ] || return 0
+    SPLASH_DIR=/usr/share/armdeck/splash /usr/bin/splashdraw \
+        --rotate "$splash_rotate" --line "$*" >/dev/null 2>&1 || true
+}
+
+say "Unpacking Steam client (first boot)..."
+tar --zstd --numeric-owner -xpf "$BUNDLE" -C "$HOME_DIR" &
+TAR_PID=$!
+while kill -0 "$TAR_PID" 2>/dev/null; do
+    sleep 15
+    MB="$(du -sm "$STEAM" 2>/dev/null | cut -f1 || true)"
+    [ -n "${MB:-}" ] && say "Unpacking Steam client... ${MB} MB"
+done
+if ! wait "$TAR_PID"; then
+    say "Steam unpack failed (see journal)..."
+    exit 1
+fi
+say "Steam client unpacked, setting permissions..."
+
+# 防御性清理：bundle 生成时已排除用户数据，这里再兜底一次。
+rm -rf \
+    "$STEAM/config" \
+    "$STEAM/userdata" \
+    "$STEAM/logs" \
+    "$STEAM/appcache" \
+    "$STEAM/steamapps" \
+    "$STEAM/dumps"
+rm -f \
+    "$HOME_DIR/.steam/steam.token" \
+    "$HOME_DIR/.steam/registry.vdf" \
+    "$HOME_DIR/.steam"/registry.vdf.*.tmp \
+    "$HOME_DIR/.steam/exportedsettings.json" \
+    "$HOME_DIR/.steam/steam.pid" \
+    "$HOME_DIR/.steam/steam.pipe" \
+    "$STEAM/package/steam_client_metrics.bin" 2>/dev/null || true
+rm -f "$STEAM"/package/*.zip* 2>/dev/null || true
+
+mkdir -p "$STEAM/package" "$STEAM/compatibilitytools.d"
+
+# 旧调试方案把 steamwebhelper 换成了 151 字节的 llvmpipe wrapper，真实
+# 二进制保留为 steamwebhelper.real。恢复真实文件，让 Steam 校验通过，
+# 并让 CEF 走 GPU。
+HELPER_DIR="$STEAM/steamrtarm64"
+if [ -f "$HELPER_DIR/steamwebhelper.real" ]; then
+    cp -f "$HELPER_DIR/steamwebhelper.real" "$HELPER_DIR/steamwebhelper"
+    chmod 0755 "$HELPER_DIR/steamwebhelper"
+    rm -f "$HELPER_DIR/steamwebhelper.real"
+fi
+
+# 旧版 ARM64 helper 脚本用 taskset 0x7c 把 CEF 绑在 CPU 2-6，排除了
+# MT6785/SM8750 的第二个大核。这里去掉这个绑定。
+if [ -f "$HELPER_DIR/steamwebhelper.sh" ]; then
+    sed -i 's/exec taskset 0x7c /exec /' "$HELPER_DIR/steamwebhelper.sh"
+fi
+
+# package/beta 对齐到实际安装的客户端，避免每次启动都触发更新检查。
+installer="$(ls "$STEAM"/package/*.installed 2>/dev/null | head -1)"
+if [ -n "$installer" ]; then
+    beta="$(basename "$installer" .installed)"
+    beta="${beta#steam_client_}"
+    beta="${beta%_linuxarm64}"
+    printf '%s\n' "$beta" > "$STEAM/package/beta"
+else
+    printf 'publicbeta\n' > "$STEAM/package/beta"
+fi
+
+UID_ARM="$(id -u armdeck 2>/dev/null || echo 1000)"
+GID_ARM="$(id -g armdeck 2>/dev/null || echo 1000)"
+chown -R "$UID_ARM:$GID_ARM" "$HOME_DIR/.local/share/Steam" "$HOME_DIR/.steam" 2>/dev/null || true
+
+# Flush the 2.5 GiB we just wrote before declaring the unpack done.  Without
+# this, sddm/picker start while the slow SD is still draining writeback and
+# their first reads (sddm binary, mali_csffw.bin) can block for many minutes.
+say "Syncing Steam files to disk..."
+sync -f "$HOME_DIR" 2>/dev/null || sync
+
+# sync -f 只等到 btrfs 把脏页交出去，等不到 SD 卡内部的 GC/写放大结束。
+# 首启连续写入 2.5 GiB 后，卡的读延迟可能飙升几分钟；此时 picker/sddm
+# 从同一张卡读二进制会被拖进 D 状态，看起来就是卡在 "Steam client ready"。
+# 这里显式等写回清空（Writeback=0 且 Dirty < 4 MiB），再给卡 5 秒静置。
+say "Finalizing storage (first boot only)..."
+if command -v btrfs >/dev/null 2>&1; then
+    btrfs filesystem sync "$HOME_DIR" 2>/dev/null || true
+fi
+i=0
+while [ "$i" -lt 90 ]; do
+    wb=$(awk '/^Writeback:/{print $2; exit}' /proc/meminfo 2>/dev/null)
+    dirty=$(awk '/^Dirty:/{print $2; exit}' /proc/meminfo 2>/dev/null)
+    [ "${wb:-0}" -eq 0 ] && [ "${dirty:-0}" -lt 4096 ] && break
+    sleep 1
+    i=$((i + 1))
+done
+echo "armdeck-steam-unpack: storage quiet after ${i}s" > /dev/kmsg 2>/dev/null || true
+sleep 5
+
+# 预热 picker：首启 SD 卡刚写完 2.5 GiB，内部 GC 可能让读延迟飙升几十秒。
+# picker 启动时要读二进制的动态库和 8MB 字体，一旦卡在 D 状态，20~30 秒
+# systemd 超时也杀不掉，整条启动链就会停住。这里在解包阶段把 picker
+# 及其依赖读进 page cache，picker 真正启动时不再碰卡。
+say "Preloading session picker..."
+if [ -x /usr/bin/armdeck-picker ]; then
+    cat /usr/bin/armdeck-picker >/dev/null 2>&1 || true
+    if command -v ldd >/dev/null 2>&1; then
+        ldd /usr/bin/armdeck-picker 2>/dev/null |
+            awk '/=> \// { print $3 }' |
+            while read -r lib; do
+                [ -f "$lib" ] && { cat "$lib" >/dev/null 2>&1 || true; }
+            done
+    fi
+    for f in /usr/share/armdeck-picker/*; do
+        [ -f "$f" ] && { cat "$f" >/dev/null 2>&1 || true; }
+    done
+fi
+for f in /usr/share/wayland-sessions/*.desktop; do
+    [ -f "$f" ] && { cat "$f" >/dev/null 2>&1 || true; }
+done
+echo "armdeck-steam-unpack: picker preloaded" > /dev/kmsg 2>/dev/null || true
+
+mkdir -p "$(dirname "$MARKER")"
+: > "$MARKER"
+sync -f "$(dirname "$MARKER")" 2>/dev/null || true
+say "Steam client ready"
+echo "armdeck-steam-unpack: 完成"

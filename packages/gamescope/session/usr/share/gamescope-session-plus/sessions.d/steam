@@ -1,0 +1,161 @@
+#! /bin/bash
+# ACE（Arch Linux ARM + KDE）的 Steam 大屏会话定义，供
+# gamescope-session-plus 使用。基于 OpenGamingCollective/gamescope-session-steam，
+# 去掉 SteamOS 专属部分（bootstraplinux、steamosctl、steam_notif_daemon）。
+# 每台机器的面板参数（旋转、DPI、连接器）来自 device-quirks，
+# 所以这个文件保持机型无关。
+
+# 客户端由 rootfs 的 Steam bundle 预置、首启解包；镜像里没有安装器。
+export GAMESCOPE_SESSION_STEAM_BOOTSTRAP_DIR="${HOME}/.local/share/Steam"
+
+# Decky Loader 需要 Steam CEF 远程调试端口（127.0.0.1:8080）。
+mkdir -p "$GAMESCOPE_SESSION_STEAM_BOOTSTRAP_DIR"
+: > "$GAMESCOPE_SESSION_STEAM_BOOTSTRAP_DIR/.cef-enable-remote-debugging"
+chown "$(id -u):$(id -g)" "$GAMESCOPE_SESSION_STEAM_BOOTSTRAP_DIR/.cef-enable-remote-debugging" 2>/dev/null || true
+
+# Steam 会话里 Guide/Home 属于 Steam（打开侧栏/overlay）。太极的
+# taiji-hotkeyd 会把 BTN_MODE 当成“返回太极”并执行 taiji-return，
+# 导致 Steam 收不到 Guide。这里只在本会话停掉它；退出后回到太极会话时
+# systemd 会按 enabled 状态重新启动。
+systemctl --user stop taiji-hotkeyd 2>/dev/null || true
+# gamepad-xboxd 用这个 PID 判断当前是不是 Steam 会话，并据此调整虚拟手柄
+# 的 MODE/THUMBL/THUMBR 编码顺序（Steam SDL 映射把 guide 放在 b12）。
+printf '%s\n' "$$" > /tmp/armdeck-steam-session 2>/dev/null || true
+
+# 按平台选择 Vulkan ICD。MT6785 用我们编译的 Mesa 27 PanVK（panfrost）；
+# 高通/Adreno 必须用 freedreno/Turnip，绝不在 QCOM 上强制 PanVK。
+_compat="$(tr '\0' '\n' < /sys/firmware/devicetree/base/compatible 2>/dev/null || true)"
+case "$_compat" in
+    *qcom,*)
+        _icd="$(ls /usr/share/vulkan/icd.d/freedreno_icd*.json 2>/dev/null | head -1)"
+        ;;
+    *)
+        _icd="$(ls /usr/share/vulkan/icd.d/panfrost_icd*.json 2>/dev/null | head -1)"
+        # PanVK（Mali）的 compute 合成写回会触发 GPU 页错误，改用 fragment 着色器
+        # 合成路径；该路径同时负责竖屏旋转的最终输出。Qualcomm/Turnip 不需要。
+        export GAMESCOPE_COMPOSITE_GRAPHICS=1
+        # Mali-G76 上全屏高斯模糊极贵：Steam 请求半径 17 时侧边栏只有 7fps，
+        # 忽略模糊请求后回到 20fps。0 = 忽略客户端请求（等于关闭模糊）。
+        export GAMESCOPE_MAX_BLUR_RADIUS=0
+        # 非阻塞翻页管线（0017）：去掉提交后的同步等待，呈现管线 2 帧深。
+        # 不设置时 gamescope 保持上游行为；该行为只在 MTK/Panfrost 上验证过。
+        export GAMESCOPE_PIPELINE_FLIPS=1
+        # Steam Big Picture 的 GL 输出窗口要求 GL 4.3 Core；Mali-G76 的
+        # Panfrost GL 只有 3.1，拿不到 4.3 上下文时会退回 CPU system composer，
+        # 侧边栏会卡到不可用。这里只对 MTK/Panfrost 欺骗 GL 版本；Qualcomm
+        # 的 freedreno GL 不需要也不应该套这个 override。
+        _gl_override="MESA_GL_VERSION_OVERRIDE=4.3 MESA_GLSL_VERSION_OVERRIDE=430 LIBGL_KOPPER_DISABLE=true"
+        ;;
+esac
+if [ -n "${_icd:-}" ]; then
+    export VK_DRIVER_FILES="$_icd"
+    export VK_ICD_FILENAMES="$_icd"
+fi
+unset _compat _icd
+
+# gamescope 直接跑在 KMS/DRM 上，不嵌套在 Weston/sway 里。
+export BACKEND=drm
+
+# SDDM 的 Wayland 会话可能继承 WAYLAND_DISPLAY（指向 greeter 的 weston socket）。
+# gamescope 是 DRM 直通，看到它反而会尝试连一个不存在的 Wayland 合成器并退出。
+unset WAYLAND_DISPLAY
+
+
+function short_session_recover {
+    # The SteamOS path calls `steamosctl switch-to-desktop-mode`; here we just drop the
+    # potentially corrupt caches so the next attempt can start clean.
+    mkdir -p "$GAMESCOPE_SESSION_STEAM_BOOTSTRAP_DIR"
+    rm -rf --one-file-system "$GAMESCOPE_SESSION_STEAM_BOOTSTRAP_DIR/config/widevine"
+}
+
+function post_gamescope_start {
+    if command -v steam-tweaks > /dev/null; then
+        steam-tweaks
+    fi
+}
+
+# --- Panel DPI / rotation ---------------------------------------------------
+# Handheld panels commonly ship without EDID, so gamescope cannot learn their
+# physical size and gamepadui lays itself out for a ~96 DPI desktop monitor.
+# device-quirks supplies a per-machine FAKE_OUTPUT_MM; the patched gamescope
+# (pocknix 0004) reads the override back through GAMESCOPE_FAKE_OUTPUT_MM.
+# Machines without an override leave it empty and gamescope uses the real
+# connector size. Rotation must be opted into per machine as well (device-quirks
+# sets FORCE_COMPOSITION_ROTATION / FORCE_COMPOSITION), so it is not forced here.
+export GAMESCOPE_FAKE_OUTPUT_MM="${FAKE_OUTPUT_MM:-}"
+# --- end panel --------------------------------------------------------------
+
+# Feature flags advertised to Steam (same set SteamOS/ChimeraOS enable).
+export STEAM_GAMESCOPE_VRR_SUPPORTED=1
+export STEAM_MANGOAPP_PRESETS_SUPPORTED=1
+export STEAM_USE_MANGOAPP=1
+export STEAM_USE_DYNAMIC_VRS=1
+export STEAM_GAMESCOPE_HAS_TEARING_SUPPORT=1
+export STEAM_GAMESCOPE_TEARING_SUPPORTED=1
+export STEAM_GAMESCOPE_HDR_SUPPORTED=1
+export STEAMOS_STEAM_REBOOT_SENTINEL="/tmp/steamos-reboot-sentinel"
+export REBOOT_SENTINEL=$STEAMOS_STEAM_REBOOT_SENTINEL
+export STEAMOS_STEAM_SHUTDOWN_SENTINEL="/tmp/steamos-shutdown-sentinel"
+export SHUTDOWN_SENTINEL=$STEAMOS_STEAM_SHUTDOWN_SENTINEL
+export STEAM_ENABLE_VOLUME_HANDLER=1
+export SRT_URLOPEN_PREFER_STEAM=1
+export STEAM_DISABLE_AUDIO_DEVICE_SWITCHING=1
+export STEAM_MULTIPLE_XWAYLANDS=1
+export STEAM_GAMESCOPE_DYNAMIC_FPSLIMITER=1
+export STEAM_GAMESCOPE_NIS_SUPPORTED=1
+export STEAM_ALLOW_DRIVE_UNMOUNT=1
+export STEAM_ALLOW_DRIVE_ADOPT=1
+export STEAM_DISABLE_MANGOAPP_ATOM_WORKAROUND=1
+export STEAM_MANGOAPP_HORIZONTAL_SUPPORTED=1
+export STEAM_GAMESCOPE_FANCY_SCALING_SUPPORT=1
+export STEAM_GAMESCOPE_COLOR_MANAGED=1
+export STEAM_GAMESCOPE_VIRTUAL_WHITE=1
+
+export STEAM_BOOTSTRAP_CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}/gamescope/bootstrap.cfg"
+mkdir -p "$(dirname "$STEAM_BOOTSTRAP_CONFIG")"
+touch "$STEAM_BOOTSTRAP_CONFIG"
+
+# Input method modules that route through the Steam on-screen keyboard.
+export QT_IM_MODULE=steam
+export GTK_IM_MODULE=Steam
+
+export CURSOR_FILE="${HOME}/.local/share/Steam/tenfoot/resource/images/cursors/arrow.png"
+export XCURSOR_THEME=steam
+export XCURSOR_SCALE=256
+
+if command -v kwriteconfig6 >/dev/null; then
+  kwriteconfig6 --file gtk-3.0/settings.ini --group Settings --key gtk-cursor-theme-name steam
+fi
+
+# --- SteamOS 平台标记 --------------------------------------------------------
+# Steam 客户端会做「平台检测」来决定走不走 OOBE：非 SteamOS 平台的机器被归到
+# steamui.so 所说的 *"a platform where we don't do OOBE"*，首启直接落到登录界面，
+# 看不到语言 / 网络 / 还原界面。检测信号（见 steamrtarm64/steam 的字符串池）依次为
+# /run/host/etc/os-release 的 ID=steamos、/etc/steamos-oobe-image、
+# GAMESCOPE_WAYLAND_DISPLAY（已由 gamescope 提供）、WSL_DISTRO_NAME、/proc/self/exe。
+#
+# 这里只负责平台信号中的 /run/host/etc/os-release（tmpfs，每次进会话重建）。
+# 另一个信号 /etc/steamos-oobe-image 是「工厂 OOBE 镜像」标记，归 root 侧的
+# armdeck-oobe-mark.service 管：/etc 归 root，本脚本以 armdeck 身份执行，既建不出
+# 也删不掉它（新建/删除要的是 /etc 的写权限，跟文件自身权限无关），早先在此
+# touch/rm 会被 2>/dev/null 吞掉，结果 OOBE 永远不出现。详见 config/armdeck-osp/README.md。
+if [[ ! -e /run/host/etc/os-release ]]; then
+    mkdir -p /run/host/etc 2>/dev/null || true
+    printf '%s\n' \
+        'NAME="SteamOS"' \
+        'PRETTY_NAME="SteamOS"' \
+        'ID=steamos' \
+        'ID_LIKE=arch' \
+        'BUILD_ID=rolling' \
+        'VERSION_ID=3.8' \
+        > /run/host/etc/os-release 2>/dev/null || true
+fi
+# --- end SteamOS 平台标记 ----------------------------------------------------
+
+# gamescope-session-plus 最终执行的客户端命令。
+# Steam 的 Big Picture 输出窗口由 SDL 创建。环境里只有 DISPLAY 时 SDL 走
+# X11，Xwayland 下 GLX 拿不到 GL context，Steam 会退化为 "system composer"，
+# 侧边栏等 UI 动画全部走 CPU。这里只对 steam 进程设置 WAYLAND_DISPLAY
+# （不能全局 export，否则 gamescope 启动时会误以为自己要连 Wayland），
+# SDL 就会用 Wayland + EGL（panfrost）渲染，CEF 也能走 GPU 合成。
+export CLIENTCMD="${_gl_override:+env $_gl_override }steam -steamdeck -steampal -steamos3 -gamepadui -noshaders -noverifyfiles -nobootstrapupdate -skipinitialbootstrap -norepairfiles"

@@ -1,0 +1,15 @@
+[Unit]
+Description=ArmDeck audio bring-up and routing (platform-aware)
+After=alsa-restore.service sound.target
+Wants=alsa-restore.service
+Before=sddm.service
+ConditionPathExists=/proc/asound/cards
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/armdeck-audio-setup
+RemainAfterExit=yes
+TimeoutStartSec=45
+
+[Install]
+WantedBy=multi-user.target

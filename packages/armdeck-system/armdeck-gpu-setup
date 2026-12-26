@@ -1,0 +1,82 @@
+#!/bin/sh
+# Pick the GPU / Vulkan driver for the current SoC at boot.
+#
+# The image is shared between MediaTek (MT6785) and Qualcomm (SM8750).
+# MediaTek uses mediatek_drm + panfrost/PanVK; Qualcomm uses msm + Turnip.
+# Never load the other vendor's DRM/Vulkan driver, and point the Vulkan loader
+# at the matching ICD only.
+# Usage: armdeck-gpu-setup [--early]
+#
+# armdeck-gpu.service calls this with --early before picker/sddm.  On QCOM the
+# early call exits immediately: msm/Adreno is built-in and sddm's ExecStartPre
+# (without --early) already writes the freedreno ICD, so QCOM boot ordering is
+# unchanged.  On MTK (both --early and the later sddm ExecStartPre) this loads
+# mediatek_drm/panfrost and waits for renderD128 before picker starts.
+set -u
+
+early=0
+[ "${1:-}" = "--early" ] && early=1
+
+compat="$(tr '\0' '\n' < /sys/firmware/devicetree/base/compatible 2>/dev/null || true)"
+case "$compat" in
+    *qcom,*) platform=qcom ;;
+    *)       platform=mtk  ;;
+esac
+
+find_icd() {
+    for f in /usr/share/vulkan/icd.d/$1*.json; do
+        [ -f "$f" ] && { echo "$f"; return 0; }
+    done
+    return 1
+}
+
+case "$platform" in
+qcom)
+    if [ "$early" = 1 ]; then
+        exit 0
+    fi
+    # msm/Adreno is normally built-in; don't touch MediaTek modules.
+    modprobe msm 2>/dev/null || true
+    icd="$(find_icd freedreno || true)"
+    ;;
+mtk)
+    # modprobe takes ONE module name; "modprobe mediatek_drm panfrost" treats
+    # "panfrost" as a module parameter and silently loads neither correctly.
+    modprobe mediatek_drm 2>/dev/null || true
+    modprobe panfrost 2>/dev/null || true
+
+    # panfrost can return -EPROBE_DEFER during boot when one of its providers
+    # is not ready yet.  A plain modprobe does not retry; previously the bind
+    # only happened when plugging USB kicked the deferred-probe queue, which
+    # left sddm/weston without renderD128 (screen stuck on the last splash).
+    # Kick the probe ourselves and wait up to 20s, independent of USB.
+    i=0
+    while [ "$i" -lt 40 ]; do
+        [ -e /dev/dri/renderD128 ] && break
+        echo 13040000.gpu > /sys/bus/platform/drivers_probe 2>/dev/null || true
+        sleep 0.5
+        i=$((i + 1))
+    done
+    if [ -e /dev/dri/renderD128 ]; then
+        echo "armdeck-gpu-setup: panfrost renderD128 ready after $i kick(s)"
+    else
+        echo "armdeck-gpu-setup: WARN renderD128 missing after 20s;" \
+             "deferred=[$(cat /sys/kernel/debug/devices_deferred 2>/dev/null | tr '\n' ' ')]"
+    fi
+    icd="$(find_icd panfrost || true)"
+    ;;
+esac
+
+mkdir -p /etc/environment.d
+if [ -n "${icd:-}" ]; then
+    cat > /etc/environment.d/90-armdeck-vulkan.conf <<EOF
+VK_DRIVER_FILES=$icd
+VK_ICD_FILENAMES=$icd
+EOF
+else
+    rm -f /etc/environment.d/90-armdeck-vulkan.conf
+fi
+
+# Keep a marker for debugging / other services.
+printf '%s\n' "$platform" > /run/armdeck-platform 2>/dev/null || true
+exit 0

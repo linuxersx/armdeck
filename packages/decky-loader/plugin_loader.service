@@ -1,0 +1,23 @@
+[Unit]
+Description=SteamDeck Plugin Loader (Decky)
+Documentation=https://github.com/SteamDeckHomebrew/decky-loader
+After=network.target local-fs.target home.mount
+Before=display-manager.service
+
+[Service]
+Type=simple
+User=root
+Restart=always
+RestartSec=1
+KillMode=process
+TimeoutStopSec=15
+ExecStartPre=/usr/libexec/armdeck-decky-loader apply
+ExecStart=/home/armdeck/homebrew/services/PluginLoader
+WorkingDirectory=/home/armdeck/homebrew/services
+Environment=UNPRIVILEGED_PATH=/home/armdeck/homebrew
+Environment=PRIVILEGED_PATH=/home/armdeck/homebrew
+Environment=LOG_LEVEL=INFO
+
+# 不再加入 multi-user.target：Decky 只在 Steam 会话需要。
+# 由 /usr/local/bin/armdeck-steam-session 启动；picker/太极/MinUI 不启动，
+# 进入这些会话时由 armdeck-session-select / armdeck-taiji-session 停止。

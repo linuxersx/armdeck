@@ -1,0 +1,23 @@
+#!/bin/sh
+# Record the state of the DRM / deferred-probe world just after the first-boot
+# Steam unpack, before picker/SDDM.  The log lives on the persistent data
+# partition, so it survives a stuck boot and can be read after plugging USB.
+LOG=/var/lib/armdeck/boot-trace.log
+
+mkdir -p /var/lib/armdeck 2>/dev/null || true
+
+{
+    echo "=== $(date -u '+%F %T') uptime=$(cut -d. -f1 /proc/uptime 2>/dev/null)s ==="
+    echo "model:    $(tr -d '\0' < /proc/device-tree/model 2>/dev/null)"
+    echo "fb:       $(cat /proc/fb 2>/dev/null | tr '\n' ' ')"
+    echo "dri:      $(ls /dev/dri 2>/dev/null | tr '\n' ' ')"
+    echo "deferred: $(cat /sys/kernel/debug/devices_deferred 2>/dev/null | tr '\n' ' ')"
+    echo "panfrost: $(dmesg 2>/dev/null | grep -iE 'panfrost|13040000\.gpu' | tail -6 | tr '\n' '|')"
+} >> "$LOG" 2>/dev/null
+
+# Keep the file small; it is appended once per boot.
+if [ -f "$LOG" ]; then
+    tail -n 200 "$LOG" > "$LOG.tmp" 2>/dev/null && mv "$LOG.tmp" "$LOG" 2>/dev/null || true
+fi
+
+exit 0

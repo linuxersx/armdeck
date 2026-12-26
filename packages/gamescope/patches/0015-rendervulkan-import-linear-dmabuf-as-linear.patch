@@ -1,0 +1,17 @@
+--- a/src/rendervulkan.cpp
++++ b/src/rendervulkan.cpp
+@@ -2474,6 +2474,14 @@
+ 	if ( pDMA != nullptr )
+ 	{
+ 		assert( drmFormat == pDMA->format );
++
++		// A dma-buf with DRM_FORMAT_MOD_INVALID carries no explicit layout and
++		// therefore must be treated as linear.  Creating the imported VkImage
++		// with OPTIMAL tiling lets the driver pick AFBC/tiled, and the linear
++		// buffer is then sampled with the wrong layout: garbled output and GPU
++		// page faults.  Pin the import to LINEAR in this case.
++		if ( pDMA->modifier == DRM_FORMAT_MOD_INVALID )
++			imageInfo.tiling = tiling = VK_IMAGE_TILING_LINEAR;
+ 	}
+ 
+ 	if ( g_device.supportsModifiers() && pDMA && pDMA->modifier != DRM_FORMAT_MOD_INVALID )

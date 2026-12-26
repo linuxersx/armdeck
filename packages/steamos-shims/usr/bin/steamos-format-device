@@ -1,0 +1,10 @@
+#!/bin/bash
+# armdeck-osp — Steam「存储」界面以非 root 的 armdeck 用户运行本脚本，
+# 因此它用 pkexec 提权调用真正的格式化程序。
+#
+# 50-armdeck-osp.rules 必须精确授权下面这个程序且不弹密码框 —— gamescope 大屏会话里
+# 显示不了 polkit 密码对话框，一旦弹框就会静默失败。
+#
+# 注意：/usr/lib/hwsupport/format-device.sh 是本仓库提供的安全实现，会拒绝一切格式化
+# 请求（见该文件顶部说明），目的是让 Steam UI 拿到稳定的应答而不是 127。
+exec pkexec /usr/lib/hwsupport/format-device.sh "$@"

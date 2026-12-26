@@ -1,0 +1,73 @@
+# 本地文档，不随仓库分发（docs/ 与所有 Markdown 文档）
+/docs/
+**/docs/
+*.md
+
+# 独立仓库（各自维护、单独发布）
+/LK
+/abl
+/LK-baseline-src/
+/ARMDECK-Bootloader/
+
+# 外部源码/构建缓存（由构建脚本按需从远端拉取）
+/.adbd-build/
+/gs/
+/tools/mtkclient/
+/packages/linux/linux-mtk-qcom/
+/packages/linux/vendor-dts/
+
+# 本地备份、快照、实验、输出与设备私有状态
+/backups/
+/backup/
+/snapshots/
+/experiments/
+/tmp/
+/out/
+/.state
+/hwparam.json
+/-
+**/.DS_Store
+**/__pycache__/
+*.pyc
+*.log
+
+# 构建产物
+**/out/
+**/build/
+**/build-*/
+*.o
+*.cmd
+*.img
+*.a
+*.so
+
+# 不随仓库分发的大型/第三方二进制与可重建包
+/packages/archlinuxarm/
+/packages/steam/core/
+/packages/firmware/mtk/
+/packages/firmware/qcom/
+/packages/decky-clash/data/
+/packages/decky-clash/plugin/
+/packages/decky-loader/usr/
+/packages/mangohud/prebuilt/
+/packages/inputplumber/prebuilt/
+/packages/minui/payload/
+/packages/switchp/prebuilt/
+/packages/armdeck-ssc/prebuilt/
+/packages/cemu/cemu-bin-*.zip
+*.pkg.tar.zst
+*.pkg.tar.xz
+/tools/windows/dist/
+/tools/gptest_tui
+/tools/btstp-bridge
+
+# 可重新编译生成的本地二进制
+/packages/_archive/
+/packages/armdeck-adbd/adbd
+/packages/armdeck-powerd/armdeck-powerd.new
+/packages/armdeck-powerd/armdeck-powermgr
+/packages/armdeck-powerd/armdeck-powerd
+/packages/armdeck-system/armdeck-update
+/packages/armdeck-system/armdeck-reboot-syscall
+/packages/initramfs/chroot_exec
+/packages/taiji/taiji-hotkeyd

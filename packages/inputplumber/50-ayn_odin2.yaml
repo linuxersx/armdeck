@@ -1,0 +1,45 @@
+# AYN Odin 2 / Odin 2 Portal — ArmDeck overrides
+#
+# 与 InputPlumber 自带的 50-ayn_odin2.yaml 的区别：
+#   · 默认目标设备 deck-uhid（Steam 大屏统一 Steam Deck 控制器）
+#   · gpio-keys-paddles 是 Odin2 DTS 暴露的 M1/M2 背键（BTN_Z/BTN_C），
+#     由 rsinput1 映射为 LeftPaddle1/RightPaddle1；源节点由 InputPlumber 隐藏
+#     （另有 74-armdeck-hide-paddles.rules 兜底，避免 RetroArch 误枚举）。
+version: 1
+kind: CompositeDevice
+name: AYN Odin 2
+
+options:
+  auto_manage: true
+
+matches:
+  - udev:
+      sys_path: /sys/firmware/devicetree/base
+      attributes:
+        - name: compatible
+          value: ayn,odin2
+  - udev:
+      sys_path: /sys/firmware/devicetree/base
+      attributes:
+        - name: compatible
+          value: ayn,odin2portal
+
+source_devices:
+  - group: gamepad
+    capability_map_id: rsinput1
+    evdev:
+      name: AYN Odin2 Gamepad
+      phys_path: rsinput-gamepad/input0
+      vendor_id: "2020"
+      product_id: "3001"
+      handler: event*
+
+  - group: gamepad
+    capability_map_id: rsinput1
+    evdev:
+      name: gpio-keys-paddles
+      phys_path: gpio-keys/input0
+      handler: event*
+
+target_devices:
+  - deck-uhid

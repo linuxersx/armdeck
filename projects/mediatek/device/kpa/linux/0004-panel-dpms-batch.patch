@@ -1,0 +1,128 @@
+--- a/include/drm/drm_mipi_dsi.h
++++ b/include/drm/drm_mipi_dsi.h
+@@ -94,6 +94,13 @@
+ 		      struct mipi_dsi_device *dsi);
+ 	ssize_t (*transfer)(struct mipi_dsi_host *host,
+ 			    const struct mipi_dsi_msg *msg);
++	/*
++	 * 可选：批量命令模式开关。面板初始化/关断表通常包含几十条 DCS
++	 * 命令；在 video mode 下逐条发送时，每条命令都会停视频、等
++	 * VM_DONE、切命令模式、再恢复视频，代价约一帧（16 ms）。
++	 * 面板驱动可在整张表前后调用本回调，让 host 只切换一次。
++	 */
++	int (*set_cmd_mode)(struct mipi_dsi_host *host, bool enable);
+ };
+ 
+ /**
+@@ -274,6 +281,7 @@
+ int devm_mipi_dsi_attach(struct device *dev, struct mipi_dsi_device *dsi);
+ int mipi_dsi_shutdown_peripheral(struct mipi_dsi_device *dsi);
+ int mipi_dsi_turn_on_peripheral(struct mipi_dsi_device *dsi);
++int mipi_dsi_set_cmd_mode(struct mipi_dsi_device *dsi, bool enable);
+ int mipi_dsi_set_maximum_return_packet_size(struct mipi_dsi_device *dsi,
+ 					    u16 value);
+ int mipi_dsi_compression_mode(struct mipi_dsi_device *dsi, bool enable);
+--- a/drivers/gpu/drm/drm_mipi_dsi.c
++++ b/drivers/gpu/drm/drm_mipi_dsi.c
+@@ -457,7 +457,27 @@
+ 		msg->flags |= MIPI_DSI_MSG_USE_LPM;
+ 
+ 	return ops->transfer(dsi->host, msg);
++}
++
++/**
++ * mipi_dsi_set_cmd_mode - enter/leave command mode for a batch of DCS commands
++ * @dsi: DSI peripheral device
++ * @enable: true to enter command mode, false to restore video mode
++ *
++ * This is an optional host callback. It lets a panel driver send a whole
++ * initialization or suspend table while the DSI host stays in command mode,
++ * instead of stopping/restarting the video stream for every DCS write.
++ *
++ * Return: 0 on success, or a negative error code from the host.
++ */
++int mipi_dsi_set_cmd_mode(struct mipi_dsi_device *dsi, bool enable)
++{
++	if (!dsi->host->ops || !dsi->host->ops->set_cmd_mode)
++		return 0;
++
++	return dsi->host->ops->set_cmd_mode(dsi->host, enable);
+ }
++EXPORT_SYMBOL_GPL(mipi_dsi_set_cmd_mode);
+ 
+ /**
+  * mipi_dsi_packet_format_is_short - check if a packet is of the short format
+--- a/drivers/gpu/drm/mediatek/mtk_dsi.c
++++ b/drivers/gpu/drm/mediatek/mtk_dsi.c
+@@ -664,6 +664,10 @@
+ 
+ static s32 mtk_dsi_switch_to_cmd_mode(struct mtk_dsi *dsi, u8 irq_flag, u32 t)
+ {
++	/* 已经处于命令模式：batch 调用时不要重复等 VM_DONE。 */
++	if (!(readl(dsi->regs + DSI_MODE_CTRL) & MODE))
++		return 0;
++
+ 	mtk_dsi_irq_data_clear(dsi, irq_flag);
+ 	mtk_dsi_set_cmd_mode(dsi);
+ 	struct drm_device *drm = dsi->bridge.dev;
+@@ -1240,11 +1244,28 @@
+ 
+ 	return ret < 0 ? ret : recv_cnt;
+ }
++
++static int mtk_dsi_host_set_cmd_mode(struct mipi_dsi_host *host, bool enable)
++{
++	struct mtk_dsi *dsi = host_to_dsi(host);
+ 
++	if (enable) {
++		if (!(readl(dsi->regs + DSI_MODE_CTRL) & MODE))
++			return 0;
++		mtk_dsi_stop(dsi);
++		return mtk_dsi_switch_to_cmd_mode(dsi, VM_DONE_INT_FLAG, 500);
++	}
++
++	mtk_dsi_set_mode(dsi);
++	mtk_dsi_start(dsi);
++	return 0;
++}
++
+ static const struct mipi_dsi_host_ops mtk_dsi_ops = {
+ 	.attach = mtk_dsi_host_attach,
+ 	.detach = mtk_dsi_host_detach,
+ 	.transfer = mtk_dsi_host_transfer,
++	.set_cmd_mode = mtk_dsi_host_set_cmd_mode,
+ };
+ 
+ static int mtk_dsi_probe(struct platform_device *pdev)
+--- a/drivers/gpu/drm/panel/panel-sitronix-st7123p.c
++++ b/drivers/gpu/drm/panel/panel-sitronix-st7123p.c
+@@ -318,8 +318,12 @@
+ 		return 0;
+ 
+ 	pr_err("ST7123P: enable enter\n");
++	/* 整张 init 表在命令模式下一次发完，避免每条 DCS 命令都停/
++	 * 等 VM_DONE/切模式/恢复 video，约 16 ms/条。 */
++	mipi_dsi_set_cmd_mode(ctx->dsi, true);
+ 	ret = st7123p_send_table(ctx->dsi, ctx->desc->init,
+ 				 ctx->desc->init_len);
++	mipi_dsi_set_cmd_mode(ctx->dsi, false);
+ 	pr_err("ST7123P: enable done ret=%d\n", ret);
+ 	return ret;
+ }
+@@ -332,9 +336,15 @@
+ 	if (!ctx->prepared)
+ 		return 0;
+ 
++	/* 注意：不要在 panel disable 里提前停 video。DRM commit 还有
++	 * pending flip/flip_done；提前 stop 会让 commit 等 flip_done
++	 * 超时（实测 off 从约 0.5 s 变成 2.1 s）。suspend 表保持逐条
++	 * 发送，由后面的 mtk_dsi_poweroff() 正常停流。 */
+ 	st7123p_send_table(ctx->dsi, ctx->desc->suspend,
+ 			   ctx->desc->suspend_len);
+-	msleep(120);
++	/* 原厂 4.14.186 lcm_suspend() 在表后只 mdelay(50)；
++	 * 表内已有 0xfc 50 / 120 / 50，不要再用 120 ms。 */
++	msleep(50);
+ 	return 0;
+ }
+ 

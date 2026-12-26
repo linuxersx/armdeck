@@ -1,0 +1,155 @@
+diff --git a/drivers/input/joystick/rsinput.c b/drivers/input/joystick/rsinput.c
+--- a/drivers/input/joystick/rsinput.c
++++ b/drivers/input/joystick/rsinput.c
+@@ -18,6 +18,7 @@
+ #include <linux/serdev.h>
+ #include <linux/slab.h>
+ #include <linux/soc/qcom/qcom_hv_haptics.h>
++#include <linux/string.h>
+ #include <uapi/linux/sched/types.h>
+ 
+ static int update_params=0;
+@@ -123,6 +124,7 @@
+ #define MCU_PKT_SIZE_MIN          9
+ 
+ #define MCU_VERSION_MAX_LEN       64
++#define RSINPUT_KEYMAP_LEN        16
+ 
+ struct rsinput_driver {
+     struct serdev_device *serdev;
+@@ -137,6 +139,9 @@
+     bool invert_ry;
+     uint8_t rx_buf[1024];
+     uint8_t sequence_number;
++    /* 按 DT gamepad-layout 调整后的按键表，默认按 MCU 物理位置上报 */
++    /* Keymap adjusted by DT gamepad-layout; reports by MCU physical position by default */
++    unsigned int keymap[RSINPUT_KEYMAP_LEN];
+ };
+ 
+ static bool rumble_enable = true;
+@@ -283,10 +287,10 @@
+         update_params = 0;
+     }
+ 
+-    bitmap_xor(&changes, &current_states, &prev_states, ARRAY_SIZE(keymap));
+-
+-    for_each_set_bit(i, &changes, ARRAY_SIZE(keymap)) {
+-        input_report_key(drv->input, keymap[i], (current_states & BIT(i)));
++    bitmap_xor(&changes, &current_states, &prev_states, ARRAY_SIZE(drv->keymap));
++
++    for_each_set_bit(i, &changes, ARRAY_SIZE(drv->keymap)) {
++        input_report_key(drv->input, drv->keymap[i], (current_states & BIT(i)));
+     }
+ 
+     int16_t raw_trig_l = (data[FRAME_POS_DATA_3] | (data[FRAME_POS_DATA_4] << 8));
+@@ -509,6 +513,43 @@
+ 
+     drv->input->phys = "rsinput-gamepad/input0";
+ 
++    /* 默认按物理位置上报（bit4=上/bit5=左/bit6=右/bit7=下）。若 DTB 提供
++     * Report by physical position by default (bit4=up/bit5=left/bit6=right/bit7=down). If DTB provides
++     * gamepad-layout，则把按键表调整为与机身丝印一致，让用户态（InputPlumber、
++     * gamepad-layout, adjust the keymap to match the chassis silkscreen so userspace (InputPlumber,
++     * MinUI 等）直接按 A=SOUTH/B=EAST/X=NORTH/Y=WEST 读取：
++     * MinUI, etc.) directly reads A=SOUTH/B=EAST/X=NORTH/Y=WEST:
++     *   nintendo：右=A、下=B，交换 EAST/SOUTH（bit6/bit7）
++     *   nintendo: right=A, down=B, swap EAST/SOUTH (bit6/bit7)
++     *   xbox：左=X、上=Y，交换 NORTH/WEST（bit4/bit5）
++     *   xbox: left=X, up=Y, swap NORTH/WEST (bit4/bit5)
++     */
++    for (int i = 0; i < ARRAY_SIZE(keymap); i++)
++        drv->keymap[i] = keymap[i];
++    {
++        const char *layout = NULL;
++
++        if (!device_property_read_string(&serdev->dev, "gamepad-layout", &layout) &&
++            layout && strcmp(layout, "xbox") != 0 && strcmp(layout, "nintendo") != 0) {
++            dev_warn(&serdev->dev, "unknown gamepad-layout '%s', keep positional mapping\n",
++                     layout);
++        } else if (layout) {
++            if (strcmp(layout, "nintendo") == 0) {
++                unsigned int tmp = drv->keymap[6];
++
++                drv->keymap[6] = drv->keymap[7];
++                drv->keymap[7] = tmp;
++            } else if (strcmp(layout, "xbox") == 0) {
++                unsigned int tmp = drv->keymap[4];
++
++                drv->keymap[4] = drv->keymap[5];
++                drv->keymap[5] = tmp;
++            }
++            dev_info(&serdev->dev, "gamepad-layout '%s': face buttons report by silkscreen\n",
++                     layout);
++        }
++    }
++
+     error = device_property_read_string(&serdev->dev, "gamepad-name", &drv->input->name);
+     if (error) {
+         drv->input->name = "RSInput Gamepad";
+@@ -525,8 +561,8 @@
+     drv->input->id.version = (u16)gamepad_rev;
+ 
+     __set_bit(EV_KEY, drv->input->evbit);
+-    for (int i = 0; i < ARRAY_SIZE(keymap); i++)
+-        input_set_capability(drv->input, EV_KEY, keymap[i]);
++    for (int i = 0; i < ARRAY_SIZE(drv->keymap); i++)
++        input_set_capability(drv->input, EV_KEY, drv->keymap[i]);
+ 
+     __set_bit(EV_ABS, drv->input->evbit);
+     input_set_abs_params(drv->input, ABS_X,
+diff --git a/arch/arm64/boot/dts/qcom/cq8725s-ayn-common.dtsi b/arch/arm64/boot/dts/qcom/cq8725s-ayn-common.dtsi
+--- a/arch/arm64/boot/dts/qcom/cq8725s-ayn-common.dtsi
++++ b/arch/arm64/boot/dts/qcom/cq8725s-ayn-common.dtsi
+@@ -1410,6 +1410,9 @@
+ 		compatible = "gamepad,rsinput";
+ 
+ 		gamepad-name = "AYN Odin3 Gamepad";
++		/* 任天堂丝印：右=A、下=B、上=X、左=Y；由 rsinput 按丝印上报。 */
++		/* Nintendo silkscreen: right=A, down=B, up=X, left=Y; rsinput reports by silkscreen. */
++		gamepad-layout = "nintendo";
+ 		gamepad-bus = <0x0003>;
+ 		gamepad-vid = <0x2020>;
+ 		gamepad-pid = <0x3001>;
+diff --git a/arch/arm64/boot/dts/qcom/cq8725s-ayn-odin3portal.dts b/arch/arm64/boot/dts/qcom/cq8725s-ayn-odin3portal.dts
+--- a/arch/arm64/boot/dts/qcom/cq8725s-ayn-odin3portal.dts
++++ b/arch/arm64/boot/dts/qcom/cq8725s-ayn-odin3portal.dts
+@@ -369,6 +369,9 @@
+ &uart15 {
+ 	gamepad {
+ 		gamepad-name = "AYN Odin3 Portal Gamepad";
++		/* Odin 3 Portal 是 Xbox 布局：下=A、右=B、左=X、上=Y；rsinput 按丝印上报。 */
++		/* Odin 3 Portal is Xbox layout: down=A, right=B, left=X, up=Y; rsinput reports by silkscreen. */
++		gamepad-layout = "xbox";
+ 		rumble-haptics;
+ 	};
+ };
+diff --git a/arch/arm64/boot/dts/qcom/qcs8550-ayn-common.dtsi b/arch/arm64/boot/dts/qcom/qcs8550-ayn-common.dtsi
+--- a/arch/arm64/boot/dts/qcom/qcs8550-ayn-common.dtsi
++++ b/arch/arm64/boot/dts/qcom/qcs8550-ayn-common.dtsi
+@@ -1704,8 +1704,11 @@
+ 		compatible = "gamepad,rsinput";
+ 
+ 		gamepad-name = "AYN Odin2 Gamepad";
+-		/* gamepad-xboxd 读取的布局提示：A 右/B 下（任天堂顺序），
+-		 * BTN_BACK 作为分享/截图键。 */
++		/* 任天堂丝印：右=A、下=B、上=X、左=Y；由 rsinput 按丝印上报。
++		 * Nintendo silkscreen: right=A, down=B, up=X, left=Y; rsinput reports by silkscreen.
++		 * Odin2 Portal 在自身 DTS 覆盖为 "xbox"。BTN_BACK 作为分享/截图键。
++		 * Odin2 Portal overrides this to "xbox" in its own DTS. BTN_BACK is used as share/screenshot key.
++		 */
+ 		gamepad-layout = "nintendo";
+ 		gamepad-screenshot = <0x116>;
+ 		gamepad-bus = <0x0003>;
+diff --git a/arch/arm64/boot/dts/qcom/qcs8550-ayn-odin2portal.dts b/arch/arm64/boot/dts/qcom/qcs8550-ayn-odin2portal.dts
+--- a/arch/arm64/boot/dts/qcom/qcs8550-ayn-odin2portal.dts
++++ b/arch/arm64/boot/dts/qcom/qcs8550-ayn-odin2portal.dts
+@@ -291,3 +291,9 @@
+ &spk_amp_r {
+ 	firmware-name = "qcom/sm8550/ayn/odin2portal/aw883xx_acf.bin";
+ };
++
++/* Odin 2 Portal 是 Xbox 布局：下=A、右=B、左=X、上=Y，rsinput 按丝印上报。 */
++/* Odin 2 Portal is Xbox layout: down=A, right=B, left=X, up=Y; rsinput reports by silkscreen. */
++&gamepad {
++	gamepad-layout = "xbox";
++};

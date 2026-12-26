@@ -1,0 +1,165 @@
+# AYANEO Pocket Air Mini (merged mtk-gamepad: GPIO buttons + ADC sticks/triggers).
+#
+# KPA 的 DTS 已经是“按丝印”映射：
+#   KEY_A -> BTN_A(BTN_SOUTH)   KEY_B -> BTN_B(BTN_EAST)
+#   KEY_X -> BTN_X(BTN_NORTH)   KEY_Y -> BTN_Y(BTN_WEST)
+# 这里保持丝印语义透传：A/B/X/Y 都按机身丝印输出，不做额外交换。
+#
+# 十字键在 DTB 里是 BTN_DPAD_*（EV_ABS 松开不会归零，已改）；
+# LC/RC/EQ 是厂商键。
+version: 2
+kind: CapabilityMap
+name: AYANEO Pocket Air Mini
+id: airmini
+
+mapping:
+  - name: D-Pad Up
+    source_events:
+      - evdev:
+          event_type: KEY
+          event_code: BTN_DPAD_UP
+          value_type: button
+    target_event:
+      gamepad:
+        button: DPadUp
+
+  - name: D-Pad Down
+    source_events:
+      - evdev:
+          event_type: KEY
+          event_code: BTN_DPAD_DOWN
+          value_type: button
+    target_event:
+      gamepad:
+        button: DPadDown
+
+  - name: D-Pad Left
+    source_events:
+      - evdev:
+          event_type: KEY
+          event_code: BTN_DPAD_LEFT
+          value_type: button
+    target_event:
+      gamepad:
+        button: DPadLeft
+
+  - name: D-Pad Right
+    source_events:
+      - evdev:
+          event_type: KEY
+          event_code: BTN_DPAD_RIGHT
+          value_type: button
+    target_event:
+      gamepad:
+        button: DPadRight
+
+  # DTB 按机身丝印上报：A=BTN_SOUTH、B=BTN_EAST、X=BTN_NORTH、Y=BTN_WEST。
+  # 不做 North/West 交换：Steam deck-uhid 直接按丝印输出 A/B/X/Y，
+  # 任天堂布局机型保持 Steam“使用任天堂按键布局”关闭即可与机身丝印一致。
+  - name: X Button
+    source_events:
+      - evdev:
+          event_type: KEY
+          event_code: BTN_NORTH
+          value_type: button
+    target_event:
+      gamepad:
+        button: North
+
+  - name: Y Button
+    source_events:
+      - evdev:
+          event_type: KEY
+          event_code: BTN_WEST
+          value_type: button
+    target_event:
+      gamepad:
+        button: West
+
+  # LC / RC / EQ（DTS 已改成 BTN_TRIGGER_HAPPY1/2/3）
+  - name: Left Paddle
+    source_events:
+      - evdev:
+          event_type: KEY
+          event_code: BTN_TRIGGER_HAPPY1
+          value_type: button
+    target_event:
+      gamepad:
+        button: LeftPaddle1
+
+  - name: Right Paddle
+    source_events:
+      - evdev:
+          event_type: KEY
+          event_code: BTN_TRIGGER_HAPPY2
+          value_type: button
+    target_event:
+      gamepad:
+        button: RightPaddle1
+
+  # EQ/截图键 -> Steam Deck 右侧栏（Quick Access）。
+  # 注意不要映射成 Screenshot：InputPlumber 的 deck-uhid 会把 Screenshot
+  # 翻译成 Guide+RB 截图组合键，在当前 gamescope/panfrost 上会触发崩溃。
+  - name: Quick Access
+    source_events:
+      - evdev:
+          event_type: KEY
+          event_code: BTN_TRIGGER_HAPPY3
+          value_type: button
+    target_event:
+      gamepad:
+        button: QuickAccess
+
+  - name: Left Stick
+    source_events:
+      - evdev:
+          event_type: ABS
+          event_code: ABS_X
+          value_type: joystick_x
+      - evdev:
+          event_type: ABS
+          event_code: ABS_Y
+          value_type: joystick_y
+    target_event:
+      gamepad:
+        axis:
+          name: LeftStick
+
+  - name: Right Stick
+    source_events:
+      - evdev:
+          event_type: ABS
+          event_code: ABS_RX
+          value_type: joystick_x
+      - evdev:
+          event_type: ABS
+          event_code: ABS_RY
+          value_type: joystick_y
+    target_event:
+      gamepad:
+        axis:
+          name: RightStick
+
+  - name: Left Trigger
+    source_events:
+      - evdev:
+          event_type: ABS
+          event_code: ABS_BRAKE
+          value_type: trigger
+    target_event:
+      gamepad:
+        trigger:
+          name: LeftTrigger
+
+  - name: Right Trigger
+    source_events:
+      - evdev:
+          event_type: ABS
+          event_code: ABS_GAS
+          value_type: trigger
+    target_event:
+      gamepad:
+        trigger:
+          name: RightTrigger
+
+filtered_events: []

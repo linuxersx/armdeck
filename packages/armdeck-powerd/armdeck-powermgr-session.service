@@ -1,0 +1,15 @@
+[Unit]
+Description=ArmDeck SteamOSManager1 会话桥
+After=basic.target
+# 不跟随 graphical-session.target 停止：user@1000 跨会话常驻，旧会话退出时
+# 若停止本服务，会和新会话启动 Steam 的时序竞争，导致 Steam 判定 daemon not present。
+
+[Service]
+Type=dbus
+BusName=com.steampowered.SteamOSManager1
+ExecStart=/usr/libexec/armdeck-powermgr --session
+Restart=always
+RestartSec=1
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,52 @@
+#!/usr/bin/bash
+# ArmDeck steamos-priv-write: brightness write helper for Steam.
+set -euo pipefail
+
+WRITE_PATH="${1:-}"
+WRITE_VALUE="${2:-}"
+
+if [[ -z "$WRITE_PATH" ]]; then
+    echo "usage: $0 <path> [value]" >&2
+    exit 2
+fi
+
+# Per-panel backlight calibration: gamma, input_min, output_min, output_max.
+# Identity mapping is used unless the DT compatible selects a calibrated panel.
+panel_calibration() {
+    local compat="$1"
+    case "$compat" in
+        *ayn,odin3portal*)
+            printf '%s %s %s %s\n' 2.4 0.01 0.01 0.84
+            ;;
+        *)
+            printf '%s %s %s %s\n' 1 0 0 1
+            ;;
+    esac
+}
+
+if [[ "$WRITE_PATH" =~ ^/sys/class/backlight/([[:alnum:]_:-][[:alnum:]_.:-]*)/brightness$ ]]; then
+    name="${BASH_REMATCH[1]}"
+    [[ "$WRITE_VALUE" =~ ^[0-9]+$ ]] || exit 1
+    src_dir="/sys/class/backlight/${name}"
+    tgt_dir="$src_dir"
+    [[ -e "$tgt_dir/brightness" ]] || exit 1
+
+    compat="$(tr '\0' ' ' < /sys/firmware/devicetree/base/compatible 2>/dev/null || true)"
+    read -r gamma input_min output_min output_max <<<"$(panel_calibration "$compat")"
+    val="$(/usr/libexec/armdeck-backlight-value "$WRITE_VALUE" "$src_dir" "$tgt_dir" "$gamma" "$input_min" "$output_min" "$output_max")"
+
+    if [[ $EUID -eq 0 ]]; then
+        echo "$val" > "$tgt_dir/brightness"
+        exit 0
+    fi
+    if sudo -n /usr/libexec/armdeck-backlight-apply "$name" "$val" 2>/dev/null; then
+        exit 0
+    fi
+    busctl --system call org.freedesktop.login1 \
+        /org/freedesktop/login1/session/auto org.freedesktop.login1.Session \
+        SetBrightness ssu backlight "$name" "$val" >/dev/null
+    exit 0
+fi
+
+echo "armdeck-steamos-priv-write: unsupported write: $WRITE_VALUE -> $WRITE_PATH" >&2
+exit 1

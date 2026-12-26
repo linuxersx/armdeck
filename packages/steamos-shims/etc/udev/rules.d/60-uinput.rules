@@ -1,0 +1,7 @@
+# /dev/uinput 由内核 devtmpfs 直接创建，默认 0600 root:root，而本内核/发行版并未
+# 自带 uinput 的 udev 规则 → gamescope 会话里的 armdeck 打不开它。
+# 后果：Steam Input 无法创建虚拟手柄，Steam 日志反复报
+#   "Couldn't initialize virtual gamepad: Couldn't open /dev/uinput for writing"
+# 游戏里因而看不到手柄，即便物理手柄（4001:0428）已正常枚举在 USB 总线上。
+# 放开给 input 组写权限；TAG+="uaccess" 作为兜底，让 logind 活跃会话用户也能访问。
+SUBSYSTEM=="misc", KERNEL=="uinput", MODE="0660", GROUP="input", TAG+="uaccess"

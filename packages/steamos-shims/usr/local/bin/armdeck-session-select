@@ -1,0 +1,136 @@
+#!/bin/bash
+# armdeck-session-select — 由 armdeck-session-select@.service 以 root 调用。
+#
+# 目标：
+#   picker          停止当前图形会话与 SDDM，释放 DRM 后启动 pre-SDDM picker；
+#                   picker 选完写入 10-armdeck-autologin.conf，SDDM 随后启动。
+#   gamescope       切换到 Steam 大屏（armdeck-steam）。
+#   session-id      直接切换到指定桌面会话（如 taiji-compositor / minui）。
+#   plasma          兼容旧调用：仅当系统存在 plasma.desktop 时直接切换。
+#
+# 统一改写 /etc/sddm.conf.d/10-armdeck-autologin.conf，并清掉旧的一次性
+# 30-armdeck-session.conf 覆盖，避免字典序覆盖 picker 的选择。
+set -euo pipefail
+
+sel="${1:?usage: armdeck-session-select <picker|gamescope|plasma|<session-id>>}"
+
+WAYLAND_DIR=/usr/share/wayland-sessions
+X11_DIR=/usr/share/xsessions
+AUTOLOGIN=/etc/sddm.conf.d/10-armdeck-autologin.conf
+OVERRIDE=/etc/sddm.conf.d/30-armdeck-session.conf
+
+target_user() {
+    local user="armdeck" line
+    if [ -r /etc/armdeck-picker.conf ]; then
+        line="$(sed -n 's/^[[:space:]]*User[[:space:]]*=[[:space:]]*//p' /etc/armdeck-picker.conf 2>/dev/null | head -n1 | tr -d '\r' | sed 's/[[:space:]]*$//')"
+        [ -n "$line" ] && user="$line"
+    fi
+    printf '%s' "$user"
+}
+
+session_exists() {
+    local id="$1"
+    [[ "$id" =~ ^[A-Za-z0-9._-]+$ ]] || return 1
+    [ -f "$WAYLAND_DIR/$id.desktop" ] || [ -f "$X11_DIR/$id.desktop" ]
+}
+
+strip_desktop() {
+    local id="$1"
+    printf '%s' "${id%.desktop}"
+}
+
+write_autologin() {
+    local id="$1" user tmp
+    session_exists "$id" || {
+        echo "armdeck-session-select: 会话不存在: $id" >&2
+        exit 1
+    }
+    user="$(target_user)"
+    mkdir -p /etc/sddm.conf.d
+    tmp="$AUTOLOGIN.tmp.$$"
+    cat >"$tmp" <<EOF
+[Autologin]
+User=${user}
+Session=${id}
+Relogin=false
+EOF
+    chmod 0644 "$tmp"
+    mv -f "$tmp" "$AUTOLOGIN"
+    rm -f "$OVERRIDE"
+}
+
+switch_session() {
+    local id="$1"
+    write_autologin "$id"
+    # Decky 仅 Steam 会话需要；切走前先停掉，进入 Steam 时由
+    # armdeck-steam-session 再启动。
+    systemctl stop plugin_loader.service 2>/dev/null || true
+    systemctl stop armdeck-decky-ui.path 2>/dev/null || true
+    systemctl reset-failed sddm.service 2>/dev/null || true
+    systemctl restart --no-block sddm.service
+}
+
+wait_drm_released() {
+    local i
+    for i in $(seq 1 100); do
+        if command -v fuser >/dev/null 2>&1; then
+            if ! fuser /dev/dri/card0 >/dev/null 2>&1; then
+                return 0
+            fi
+        else
+            if ! pgrep -x gamescope >/dev/null 2>&1 &&
+               ! pgrep -f 'taiji-compositor' >/dev/null 2>&1 &&
+               ! pgrep -f 'minui' >/dev/null 2>&1; then
+                return 0
+            fi
+        fi
+        sleep 0.2
+    done
+    return 1
+}
+
+start_picker() {
+    local uid
+    uid="$(id -u "$(target_user)" 2>/dev/null || echo 1000)"
+    rm -f "$OVERRIDE"
+    # 先停 SDDM（避免它继续持有自动登录/重启），再结束 armdeck 用户会话，
+    # 让 gamescope / taiji-compositor / MinUI 全部退出并释放 DRM。
+    # Decky 在 picker 阶段不需要，先停掉释放数百 MB。
+    systemctl stop plugin_loader.service 2>/dev/null || true
+    systemctl stop armdeck-decky-ui.path 2>/dev/null || true
+    systemctl stop sddm.service 2>/dev/null || true
+    systemctl stop "user@${uid}.service" 2>/dev/null || true
+    wait_drm_released || true
+    sleep 0.3
+    systemctl reset-failed armdeck-picker.service 2>/dev/null || true
+    # picker 是 SDL2 KMSDRM pre-SDDM 程序；退出后 SDDM 按它写好的
+    # 10-armdeck-autologin.conf 启动所选会话。
+    systemctl start --no-block armdeck-picker.service sddm.service
+}
+
+case "$sel" in
+    picker|desktop)
+        start_picker
+        ;;
+    gamescope|game|steam)
+        switch_session armdeck-steam
+        ;;
+    plasma)
+        # 旧调用兼容；当前镜像通常没有 plasma.desktop。
+        if session_exists plasma; then
+            switch_session plasma
+        else
+            echo "armdeck-session-select: 会话不存在: plasma" >&2
+            exit 1
+        fi
+        ;;
+    *)
+        id="$(strip_desktop "$sel")"
+        if session_exists "$id"; then
+            switch_session "$id"
+        else
+            echo "armdeck-session-select: 未知会话 '$sel'" >&2
+            exit 2
+        fi
+        ;;
+esac

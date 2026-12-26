@@ -1,0 +1,36 @@
+#!/bin/sh
+# Konkr: 在 sway 会话里启动 Steam 大屏（X11 gamepadui）。
+#
+# - Steam 客户端只支持 X11，sway 已带 XWayland
+# - 用平铺全屏；如果 Steam 窗口没全屏，用 swaymsg 补一刀
+# - Steam 退出后让 sway 退出，回到 SDDM
+set -u
+
+STEAM_BIN="${STEAM_BIN:-/usr/bin/steam}"
+
+# Steam 需要在 X11 下运行
+if [ -z "${DISPLAY:-}" ]; then
+    for s in /tmp/.X11-unix/X*; do
+        [ -S "$s" ] || continue
+        export DISPLAY=":${s##*/X}"
+        break
+    done
+fi
+
+"$STEAM_BIN" -gamepadui -steamos3 -steampal -steamdeck &
+STEAM_PID=$!
+
+# 等窗口出现后强制全屏（不同版本窗口标题不同，逐个尝试）
+(
+    i=0
+    while [ "$i" -lt 120 ]; do
+        if command -v swaymsg >/dev/null 2>&1; then
+            swaymsg '[class="(?i)steam"] fullscreen enable' >/dev/null 2>&1 && break
+        fi
+        i=$((i + 1))
+        sleep 1
+    done
+) &
+
+wait "$STEAM_PID"
+swaymsg exit >/dev/null 2>&1 || true

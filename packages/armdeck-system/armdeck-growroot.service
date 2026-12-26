@@ -1,0 +1,16 @@
+[Unit]
+Description=Expand root partition and ext4 filesystem to fill the SD card
+Documentation=file:/usr/libexec/armdeck-growroot
+After=local-fs.target
+Before=multi-user.target graphical.target
+ConditionPathExists=!/var/lib/konkr/growroot.done
+ConditionPathIsReadWrite=/
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/armdeck-growroot
+RemainAfterExit=yes
+TimeoutStartSec=10min
+
+[Install]
+WantedBy=multi-user.target

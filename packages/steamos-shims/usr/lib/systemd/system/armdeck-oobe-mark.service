@@ -1,0 +1,17 @@
+# 同步 /etc/steamos-oobe-image 与 OOBE stage1 完成状态。
+# 必须由 root 执行：/etc 归 root，gamescope 会话里的 armdeck 用户建不出也删不掉
+# 这个标记（旧实现把它放在会话脚本 sessions.d/steam 里，touch/rm 撞权限墙后被
+# 2>/dev/null 吞掉，结果 OOBE 永远不出现）。动作见
+# /usr/lib/armdeck-osp/armdeck-oobe-mark，幂等。详见 config/armdeck-osp/README.md。
+[Unit]
+Description=Sync /etc/steamos-oobe-image with OOBE stage-1 completion
+After=local-fs.target
+Before=display-manager.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/lib/armdeck-osp/armdeck-oobe-mark
+
+[Install]
+WantedBy=multi-user.target

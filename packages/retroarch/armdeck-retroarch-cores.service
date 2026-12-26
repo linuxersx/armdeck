@@ -1,0 +1,16 @@
+[Unit]
+Description=Seed packaged libretro cores into the user RetroArch directory
+After=local-fs.target
+Before=armdeck-picker.service display-manager.service
+ConditionPathExists=/usr/lib/libretro
+
+[Service]
+Type=oneshot
+User=armdeck
+Group=armdeck
+ExecStart=/usr/libexec/armdeck-retroarch-cores
+RemainAfterExit=yes
+TimeoutStartSec=300
+
+[Install]
+WantedBy=multi-user.target

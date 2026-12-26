@@ -1,0 +1,17 @@
+# Maintainer: ArmDeck
+pkgname=armdeck-usb-mtp
+pkgver=1.0.0
+pkgrel=1
+pkgdesc="ArmDeck USB MTP switch (adb+acm <-> MTP+ADB gadget rebuild)"
+arch=('any')
+license=('MIT')
+install=armdeck-usb-mtp.install
+source=()
+sha256sums=()
+
+package() {
+  install -Dm755 "$startdir/../armdeck-system/armdeck-usb-mtp" \
+    "$pkgdir/usr/libexec/armdeck-usb-mtp"
+  install -Dm644 "$startdir/../armdeck-system/50-armdeck-usb-mtp.rules" \
+    "$pkgdir/etc/polkit-1/rules.d/50-armdeck-usb-mtp.rules"
+}

@@ -1,0 +1,18 @@
+#!/bin/bash
+# armdeck-osp — Steam 的「系统更新」钩子（steamos-update 兼容桩）。
+#
+# Steam Deck UI（以 -steamos3 -steamdeck 启动）在 OOBE 的「必做更新」步骤会按完整路径
+# /usr/bin/steamos-polkit-helpers/steamos-update 调用本脚本。若该命令不存在（退出码
+# 127），这一步会以 "Updater apply error: 2" 死锁，进而导致整个 OOBE 被跳过、直接落到
+# 登录界面。装上本桩即可让 OOBE 正常走完并弹出语言/时区/还原界面。
+#
+# Valve 的退出码约定（将来接真正的 OTA 时必须保持）：
+#   0 = 有更新可用 / apply 成功      7 = 无更新可用
+set -u
+for arg in "$@"; do
+  case "${arg}" in
+    --supports-duplicate-detection) exit 0 ;;   # 能力探测
+    check) exit 7 ;;                            # 无系统更新可用
+  esac
+done
+exit 0   # apply：无事可做，报成功

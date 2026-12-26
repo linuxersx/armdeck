@@ -1,0 +1,16 @@
+[Unit]
+Description=首启解包预置 Steam 客户端到 /home
+After=armdeck-data-init.service armdeck-growroot.service local-fs.target
+Wants=armdeck-data-init.service
+Before=sddm.service graphical.target
+ConditionPathExists=!/var/lib/armdeck/steam-unpack.done
+ConditionPathExists=/usr/share/steam/steam-arm64-client.tar.zst
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/armdeck-steam-unpack
+RemainAfterExit=yes
+TimeoutStartSec=30min
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,51 @@
+#!/bin/bash
+# AYANEO MCU gamepad mode switch for ArmDeck.
+#
+# The MCU exposes a raw UART control interface on /dev/ttyHS0. Sending the
+# 115200 8N1 command frame switches its HID report mode:
+#   xbox    -> emulate Xbox 360 controller (045e:028e), driven by kernel xpad
+#   default -> AYANEO native HID mode (4001:0428)
+# Each mode is acknowledged with a short ASCII command carrying the same mode
+# selector. Repeated calls are idempotent.
+set -euo pipefail
+
+SERIAL_DEVICE="/dev/ttyHS0"
+
+usage() {
+    echo "usage: $(basename "$0") {xbox|default}" >&2
+    exit 2
+}
+
+[ "$#" -eq 1 ] || usage
+
+if [ ! -e "$SERIAL_DEVICE" ]; then
+    echo "armdeck-ayaneo-mcu: $SERIAL_DEVICE not present, skipping"
+    exit 0
+fi
+
+stty -F "$SERIAL_DEVICE" 115200 -clocal -opost -isig -icanon -echo
+
+send_frame() {
+    printf '%b' "$1" > "$SERIAL_DEVICE"
+    sleep 0.1
+}
+
+case "$1" in
+    xbox)
+        # Binary frame: selector 05, mode 01, checksum 5b, trailer ed.
+        send_frame '\xe7\x55\x05\x01\x00\x00\x00\x00\x00\x5b\xed'
+        # ASCII confirmation: "5505010000000000" (mode digit '1').
+        send_frame '\x35\x35\x30\x35\x30\x31\x30\x30\x30\x30\x30\x30\x30\x30\x30\x30'
+        echo "armdeck-ayaneo-mcu: switched AYANEO MCU to Xbox 360 mode"
+        ;;
+    default)
+        # Binary frame: selector 05, mode 00, checksum 5a, trailer ed.
+        send_frame '\xe7\x55\x05\x00\x00\x00\x00\x00\x00\x5a\xed'
+        # ASCII confirmation: "5505000000000000" (mode digit '0').
+        send_frame '\x35\x35\x30\x35\x30\x30\x30\x30\x30\x30\x30\x30\x30\x30\x30\x30'
+        echo "armdeck-ayaneo-mcu: switched AYANEO MCU to native mode"
+        ;;
+    *)
+        usage
+        ;;
+esac

@@ -1,0 +1,5 @@
+# Odin3 (SM8750/WCN7860): the PCIe root complex wake GPIO fires repeatedly
+# during s2idle and wakes the system in ~8 seconds (before RTC/power key).
+# The endpoint is the WiFi/modem combo; disabling the root port's wakeup
+# keeps s2idle asleep. Power key and RTC wake sources are unaffected.
+ACTION=="add|change", SUBSYSTEM=="pci", KERNEL=="0000:00:00.0", ATTR{vendor}=="0x17cb", ATTR{device}=="0x011c", ATTR{power/wakeup}="disabled"

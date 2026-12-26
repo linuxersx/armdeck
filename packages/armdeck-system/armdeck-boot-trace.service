@@ -1,0 +1,12 @@
+[Unit]
+Description=ArmDeck boot trace (DRM / deferred probe)
+After=armdeck-steam-unpack.service
+Before=sddm.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/armdeck-boot-trace
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

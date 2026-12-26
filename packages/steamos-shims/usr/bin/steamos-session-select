@@ -1,0 +1,41 @@
+#!/bin/bash
+# steamos-session-select — SteamOS 契约名。
+#
+# Steam 大屏的「切换到桌面」在缺失 SessionManagement1 时会走 legacy 路径调用本脚本；
+# 桌面上的「返回游戏模式」也调用本脚本。现在统一交给 root 模板 unit
+# armdeck-session-select@.service：
+#   desktop|plasma|picker -> 进入 pre-SDDM picker 重新选择会话
+#   gamescope|game|steam  -> 回到 Steam 大屏（armdeck-steam）
+#   <session-id>          -> 直接切换到指定会话（如 taiji-compositor / minui）
+#
+# 借道 systemd 而不是 pkexec：polkit 已对整个 wheel 组放行
+# org.freedesktop.systemd1.*，且 unit 跑在 system.slice 而非当前登录会话的 cgroup，
+# 不会在切换时被自己杀掉。
+set -u
+
+usage() {
+    echo "usage: steamos-session-select [gamescope|desktop|plasma|picker|<session-id>]" >&2
+    exit 2
+}
+
+raw="${1:-}"
+case "$raw" in
+    desktop|plasma|picker)        sel=picker ;;
+    gamescope|game|steam)         sel=gamescope ;;
+    "")
+        usage
+        ;;
+    *)
+        sel="${raw%.desktop}"
+        case "$sel" in
+            *[!A-Za-z0-9._-]*|""|*..*) usage ;;
+        esac
+        if [ ! -f "/usr/share/wayland-sessions/${sel}.desktop" ] &&
+           [ ! -f "/usr/share/xsessions/${sel}.desktop" ]; then
+            usage
+        fi
+        ;;
+esac
+
+echo "steamos-session-select: next session = ${sel}" >&2
+exec systemctl start --no-block "armdeck-session-select@${sel}.service"

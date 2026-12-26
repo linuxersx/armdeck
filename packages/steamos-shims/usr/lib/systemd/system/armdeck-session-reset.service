@@ -1,0 +1,15 @@
+# 删掉 armdeck-session-select 写下的一次性 SDDM 会话覆盖，使下次开机回到默认大屏。
+#
+# 由 /etc/xdg/autostart/armdeck-session-reset.desktop 在 Plasma 会话启动后触发
+# （OnlyShowIn=KDE，gamescope 会话不会执行它）。
+#
+# 时机很关键：必须等 SDDM 读完 30- 之后再删。挂到 sddm.service 的 ExecStartPre/Post 上
+# 都不行 —— 切换本身就是「写 30- 再重启 SDDM」，那样会在本次 SDDM 读它之前/之后就删掉，
+# 导致切换失效。放到桌面会话里，SDDM 早已读完 conf，删除绝对安全。
+# 详见 config/armdeck-osp/README.md。
+[Unit]
+Description=Clear ArmDeck one-shot SDDM session override
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/rm -f /etc/sddm.conf.d/30-armdeck-session.conf

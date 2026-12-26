@@ -1,0 +1,32 @@
+diff --git a/src/gpu_fdinfo.cpp b/src/gpu_fdinfo.cpp
+index dc887b4..c4de03f 100644
+--- a/src/gpu_fdinfo.cpp
++++ b/src/gpu_fdinfo.cpp
+@@ -784,6 +784,12 @@ void GPU_fdinfo::main_thread()
+         metrics.load = get_gpu_load();
+         metrics.proc_vram_used = get_memory_used();
+ 
++        // Adreno/msm uses unified memory: no global VRAM counter exists, so
++        // show this client's resident GPU memory in the VRAM row.
++        if (module == "msm_dpu") {
++            metrics.sys_vram_used = metrics.proc_vram_used;
++        }
++
+         metrics.powerUsage = get_power_usage();
+         metrics.powerLimit = static_cast<float>(hwmon_sensors["power_limit"].val) / 1'000'000;
+ 
+diff --git a/src/gpu_fdinfo.h b/src/gpu_fdinfo.h
+index a5b1d9e..7dd0ab6 100644
+--- a/src/gpu_fdinfo.h
++++ b/src/gpu_fdinfo.h
+@@ -145,8 +145,9 @@ public:
+             drm_engine_type = "drm-engine-gfx";
+             drm_memory_type = "drm-memory-vram";
+         } else if (module == "msm_dpu") {
+-            // msm driver does not report vram usage
+             drm_engine_type = "drm-engine-gpu";
++            // Unified-memory msm exposes per-client resident GPU memory.
++            drm_memory_type = "drm-resident-memory";
+             init_kgsl();
+         } else if (module == "msm_drm") {
+             init_kgsl();

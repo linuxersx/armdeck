@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=清除一次性会话覆盖
+Name[en]=Clear one-shot session override
+Comment=让下次开机回到默认大屏
+Comment[en]=Ensure the next boot returns to the default Game Mode session
+Exec=/usr/bin/systemctl start --no-block armdeck-session-reset.service
+Terminal=false
+NoDisplay=true
+OnlyShowIn=KDE;

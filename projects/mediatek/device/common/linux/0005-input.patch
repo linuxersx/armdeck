@@ -1,0 +1,757 @@
+diff --git a/drivers/input/joystick/Kconfig b/drivers/input/joystick/Kconfig
+index 7755e5b..3fe1e95 100644
+--- a/drivers/input/joystick/Kconfig
++++ b/drivers/input/joystick/Kconfig
+@@ -54,6 +54,15 @@ config JOYSTICK_ADC
+ 	  To compile this driver as a module, choose M here: the
+ 	  module will be called adc-joystick.
+ 
++config JOYSTICK_MTK_GAMEPAD
++	tristate "MediaTek MTK gamepad (SGM58031)"
++	depends on I2C && INPUT
++	select REGMAP_I2C
++	help
++	  Say Y here to support the MediaTek MTK gamepad MCU used on
++	  AYANEO handhelds.  It exposes the analog L2/R2 triggers via an
++	  SGM58031-compatible I2C ADC.
++
+ config JOYSTICK_ADI
+ 	tristate "Logitech ADI digital joysticks and gamepads"
+ 	select GAMEPORT
+diff --git a/drivers/input/joystick/Makefile b/drivers/input/joystick/Makefile
+index 9976f59..01af77d 100644
+--- a/drivers/input/joystick/Makefile
++++ b/drivers/input/joystick/Makefile
+@@ -7,6 +7,7 @@
+ 
+ obj-$(CONFIG_JOYSTICK_A3D)		+= a3d.o
+ obj-$(CONFIG_JOYSTICK_ADC)		+= adc-joystick.o
++obj-$(CONFIG_JOYSTICK_MTK_GAMEPAD)	+= mtk-gamepad.o
+ obj-$(CONFIG_JOYSTICK_ADI)		+= adi.o
+ obj-$(CONFIG_JOYSTICK_AMIGA)		+= amijoy.o
+ obj-$(CONFIG_JOYSTICK_AS5011)		+= as5011.o
+diff --git a/drivers/input/joystick/mtk-gamepad.c b/drivers/input/joystick/mtk-gamepad.c
+new file mode 100644
+index 0000000..1ac8602
+--- /dev/null
++++ b/drivers/input/joystick/mtk-gamepad.c
+@@ -0,0 +1,321 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Minimal MediaTek MTK gamepad support for the AYANEO Pocket Air Mini.
++ *
++ * The gamepad MCU is an SGM58031-compatible I2C ADC at 0x48.  The two
++ * trigger (Hall) channels are read over I2C; the four stick axes are read
++ * from AP AUXADC channels, matching the vendor Android driver, so a single
++ * input device exposes both sticks and triggers.
++ */
++#include <linux/completion.h>
++#include <linux/delay.h>
++#include <linux/gpio/consumer.h>
++#include <linux/i2c.h>
++#include <linux/iio/consumer.h>
++#include <linux/input.h>
++#include <linux/interrupt.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/regmap.h>
++#include <linux/regulator/consumer.h>
++#include <linux/sysfs.h>
++#include <linux/workqueue.h>
++
++#define MTK_GP_POLL_MS		8
++#define SGM_REG_CONV		0x00
++#define SGM_REG_CFG		0x01
++#define SGM_CFG_L2		0xc3e2
++#define SGM_CFG_R2		0xd3e2
++
++enum mtk_gamepad_mode {
++	MTK_GP_MODE_ANALOG = 0,
++	MTK_GP_MODE_BUTTON,
++	MTK_GP_MODE_BOTH,
++};
++
++struct mtk_gamepad {
++	struct i2c_client *client;
++	struct regmap *regmap;
++	struct input_dev *input;
++	struct regulator *vcc;
++	struct gpio_desc *enable;
++	struct gpio_desc *rdy;
++	int rdy_irq;
++	struct completion done;
++	struct delayed_work work;
++	int poll_ms;
++	int mode;
++	bool l2_pressed;
++	bool r2_pressed;
++	struct iio_channel *stk[4];
++	bool stk_logged;
++};
++
++static const struct regmap_config mtk_gamepad_regmap_config = {
++	.reg_bits = 8,
++	.val_bits = 16,
++	.max_register = 0x0f,
++	.cache_type = REGCACHE_NONE,
++};
++
++static ssize_t mode_show(struct device *dev, struct device_attribute *attr,
++			 char *buf)
++{
++	struct mtk_gamepad *gp = i2c_get_clientdata(to_i2c_client(dev));
++	const char *mode;
++
++	if (!gp)
++		return -ENODEV;
++	mode = gp->mode == MTK_GP_MODE_BUTTON ? "button" :
++	       gp->mode == MTK_GP_MODE_BOTH ? "both" : "analog";
++	return sysfs_emit(buf, "%s\n", mode);
++}
++
++static ssize_t mode_store(struct device *dev, struct device_attribute *attr,
++			  const char *buf, size_t count)
++{
++	struct mtk_gamepad *gp = i2c_get_clientdata(to_i2c_client(dev));
++	int mode;
++
++	if (!gp)
++		return -ENODEV;
++	if (sysfs_streq(buf, "analog"))
++		mode = MTK_GP_MODE_ANALOG;
++	else if (sysfs_streq(buf, "button"))
++		mode = MTK_GP_MODE_BUTTON;
++	else if (sysfs_streq(buf, "both"))
++		mode = MTK_GP_MODE_BOTH;
++	else
++		return -EINVAL;
++
++	if (gp->input) {
++		input_report_key(gp->input, BTN_TL2, 0);
++		input_report_key(gp->input, BTN_TR2, 0);
++		input_sync(gp->input);
++	}
++	gp->mode = mode;
++	gp->l2_pressed = false;
++	gp->r2_pressed = false;
++	return count;
++}
++static DEVICE_ATTR_RW(mode);
++
++static struct attribute *mtk_gamepad_attrs[] = {
++	&dev_attr_mode.attr,
++	NULL,
++};
++
++static const struct attribute_group mtk_gamepad_attr_group = {
++	.attrs = mtk_gamepad_attrs,
++};
++
++static int mtk_gamepad_read_adc(struct mtk_gamepad *gp, u16 cfg)
++{
++	unsigned int val;
++	int ret;
++
++	ret = regmap_write(gp->regmap, SGM_REG_CFG, cfg);
++	if (ret)
++		return ret;
++	msleep(20);
++	ret = regmap_read(gp->regmap, SGM_REG_CONV, &val);
++	if (ret)
++		return ret;
++	return (s16)val;
++}
++
++static void mtk_gamepad_poll(struct work_struct *work)
++{
++	struct mtk_gamepad *gp = container_of(to_delayed_work(work),
++					      struct mtk_gamepad, work);
++	static const int stick_codes[4] = { ABS_X, ABS_Y, ABS_RX, ABS_RY };
++	int l2, r2, i;
++
++	for (i = 0; i < 4; i++) {
++		int val = -1, ret;
++
++		if (!gp->stk[i])
++			continue;
++		ret = iio_read_channel_raw(gp->stk[i], &val);
++		if (!gp->stk_logged)
++			dev_info(&gp->client->dev, "stick %d ret=%d val=%d\n",
++				 i, ret, val);
++		if (ret >= 0)
++			input_report_abs(gp->input, stick_codes[i], val);
++	}
++	if (!gp->stk_logged)
++		gp->stk_logged = true;
++
++	l2 = mtk_gamepad_read_adc(gp, SGM_CFG_L2);
++	r2 = mtk_gamepad_read_adc(gp, SGM_CFG_R2);
++
++	if (l2 >= 0) {
++		int v = clamp((l2 - 13480) * 255 / 3250, 0, 255);
++		bool pressed = gp->l2_pressed ? v > 40 : v > 64;
++
++		gp->l2_pressed = pressed;
++		if (gp->mode != MTK_GP_MODE_BUTTON)
++			input_report_abs(gp->input, ABS_BRAKE, v);
++		if (gp->mode != MTK_GP_MODE_ANALOG)
++			input_report_key(gp->input, BTN_TL2, pressed);
++	}
++	if (r2 >= 0) {
++		int v = clamp((r2 - 13440) * 255 / 2400, 0, 255);
++		bool pressed = gp->r2_pressed ? v > 40 : v > 64;
++
++		gp->r2_pressed = pressed;
++		if (gp->mode != MTK_GP_MODE_BUTTON)
++			input_report_abs(gp->input, ABS_GAS, v);
++		if (gp->mode != MTK_GP_MODE_ANALOG)
++			input_report_key(gp->input, BTN_TR2, pressed);
++	}
++	input_sync(gp->input);
++
++	schedule_delayed_work(&gp->work, msecs_to_jiffies(gp->poll_ms));
++}
++
++static int mtk_gamepad_probe(struct i2c_client *client)
++{
++	struct device *dev = &client->dev;
++	struct mtk_gamepad *gp;
++	unsigned int id;
++	int ret;
++
++	gp = devm_kzalloc(dev, sizeof(*gp), GFP_KERNEL);
++	if (!gp)
++		return -ENOMEM;
++
++	gp->client = client;
++	gp->mode = MTK_GP_MODE_ANALOG;
++	gp->poll_ms = MTK_GP_POLL_MS;
++	of_property_read_u32(dev->of_node, "poll-interval", &gp->poll_ms);
++	if (!gp->poll_ms)
++		gp->poll_ms = MTK_GP_POLL_MS;
++
++	gp->enable = devm_gpiod_get_optional(dev, "enable", GPIOD_OUT_HIGH);
++	if (IS_ERR(gp->enable))
++		return dev_err_probe(dev, PTR_ERR(gp->enable),
++				     "failed to get enable gpio\n");
++
++	gp->vcc = devm_regulator_get(dev, "vcc3v3");
++	if (IS_ERR(gp->vcc))
++		return dev_err_probe(dev, PTR_ERR(gp->vcc),
++				     "failed to get vcc3v3\n");
++	ret = regulator_set_voltage(gp->vcc, 3300000, 3300000);
++	if (ret)
++		dev_warn(dev, "vcc3v3 set 3.3V failed: %d\n", ret);
++	/* 先申请摇杆通道：auxadc 未就绪时直接 defer，此时还没有上电，
++	 * 避免 devres 释放已使能的 regulator 触发 WARN_ON(enable_count)。
++	 */
++	{
++		static const char * const names[4] = { "lx", "ly", "rx", "ry" };
++		int i;
++
++		for (i = 0; i < 4; i++) {
++			gp->stk[i] = devm_iio_channel_get(dev, names[i]);
++			if (IS_ERR(gp->stk[i])) {
++				long err = PTR_ERR(gp->stk[i]);
++
++				if (err == -EPROBE_DEFER)
++					return -EPROBE_DEFER;
++				dev_warn(dev, "stick channel %s unavailable: %ld\n",
++					 names[i], err);
++				gp->stk[i] = NULL;
++			}
++		}
++	}
++
++	ret = regulator_enable(gp->vcc);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to enable vcc3v3\n");
++	dev_info(dev, "vcc3v3 voltage=%d uV\n", regulator_get_voltage(gp->vcc));
++
++	if (gp->enable)
++		gpiod_set_value_cansleep(gp->enable, 1);
++	msleep(100);
++
++	init_completion(&gp->done);
++
++	gp->regmap = devm_regmap_init_i2c(client, &mtk_gamepad_regmap_config);
++	if (IS_ERR(gp->regmap))
++		return dev_err_probe(dev, PTR_ERR(gp->regmap),
++				     "failed to init regmap\n");
++
++	/* Same SGM58031 bring-up sequence as the vendor driver. */
++	if (!regmap_read(gp->regmap, 0x05, &id))
++		dev_info(dev, "SGM58031 id=%#x\n", id);
++	regmap_write(gp->regmap, 0x02, 0x0000);
++	msleep(10);
++	regmap_write(gp->regmap, 0x03, 0xffff);
++	msleep(10);
++	regmap_write(gp->regmap, 0x04, 0x0080);
++	msleep(50);
++
++	gp->input = devm_input_allocate_device(dev);
++	if (!gp->input)
++		return -ENOMEM;
++	gp->input->name = "mtk-gamepad";
++	gp->input->phys = "mtk-gamepad/input0";
++	gp->input->id.bustype = BUS_I2C;
++
++	input_set_capability(gp->input, EV_KEY, BTN_TL2);
++	input_set_capability(gp->input, EV_KEY, BTN_TR2);
++	input_set_abs_params(gp->input, ABS_GAS, 0, 255, 0, 0);
++	input_set_abs_params(gp->input, ABS_BRAKE, 0, 255, 0, 0);
++	input_set_abs_params(gp->input, ABS_X, 0, 4095, 4, 20);
++	input_set_abs_params(gp->input, ABS_Y, 0, 4095, 4, 20);
++	input_set_abs_params(gp->input, ABS_RX, 0, 4095, 4, 20);
++	input_set_abs_params(gp->input, ABS_RY, 0, 4095, 4, 20);
++
++	ret = input_register_device(gp->input);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to register input\n");
++
++	i2c_set_clientdata(client, gp);
++
++	ret = devm_device_add_group(dev, &mtk_gamepad_attr_group);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to add mode attribute\n");
++	INIT_DELAYED_WORK(&gp->work, mtk_gamepad_poll);
++	schedule_delayed_work(&gp->work, msecs_to_jiffies(gp->poll_ms));
++
++	dev_info(dev, "MTK gamepad ready (poll %d ms)\n", gp->poll_ms);
++	return 0;
++}
++
++static void mtk_gamepad_remove(struct i2c_client *client)
++{
++	struct mtk_gamepad *gp = i2c_get_clientdata(client);
++
++	cancel_delayed_work_sync(&gp->work);
++	if (gp->vcc)
++		regulator_disable(gp->vcc);
++	if (gp->enable)
++		gpiod_set_value_cansleep(gp->enable, 0);
++}
++
++static const struct of_device_id mtk_gamepad_of_match[] = {
++	{ .compatible = "mediatek,mtk-gamepad" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, mtk_gamepad_of_match);
++
++static const struct i2c_device_id mtk_gamepad_i2c_id[] = {
++	{ "mtk-gamepad", 0 },
++	{ }
++};
++MODULE_DEVICE_TABLE(i2c, mtk_gamepad_i2c_id);
++
++static struct i2c_driver mtk_gamepad_driver = {
++	.driver = {
++		.name = "mtk-gamepad",
++		.of_match_table = mtk_gamepad_of_match,
++	},
++	.probe = mtk_gamepad_probe,
++	.remove = mtk_gamepad_remove,
++	.id_table = mtk_gamepad_i2c_id,
++};
++module_i2c_driver(mtk_gamepad_driver);
++
++MODULE_DESCRIPTION("MediaTek MTK gamepad (SGM58031) driver");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/input/keyboard/gpio_keys.c b/drivers/input/keyboard/gpio_keys.c
+index 129fc42..48202f4 100644
+--- a/drivers/input/keyboard/gpio_keys.c
++++ b/drivers/input/keyboard/gpio_keys.c
+@@ -63,6 +63,35 @@ struct gpio_keys_drvdata {
+ 	struct gpio_button_data data[];
+ };
+ 
++/*
++ * Air Mini has a physical Nintendo face layout but the stock DTS uses
++ * Xbox-position key codes.  Keep Xbox as the default and allow a runtime
++ * switch to physical Nintendo labels.
++ */
++static int gpio_keys_layout;
++module_param_named(layout, gpio_keys_layout, int, 0644);
++MODULE_PARM_DESC(layout, "0=xbox position (default), 1=nintendo labels");
++
++unsigned int gpio_keys_map_code(unsigned int code)
++{
++	if (gpio_keys_layout != 1)
++		return code;
++
++	switch (code) {
++	case BTN_A:
++		return BTN_B;
++	case BTN_B:
++		return BTN_A;
++	case BTN_X:
++		return BTN_Y;
++	case BTN_Y:
++		return BTN_X;
++	default:
++		return code;
++	}
++}
++EXPORT_SYMBOL_GPL(gpio_keys_map_code);
++
+ /*
+  * SYSFS interface for enabling/disabling keys and switches:
+  *
+@@ -377,7 +406,7 @@ static void gpio_keys_gpio_report_event(struct gpio_button_data *bdata)
+ 		if (state)
+ 			input_event(input, type, button->code, button->value);
+ 	} else {
+-		input_event(input, type, *bdata->code, state);
++		input_event(input, type, gpio_keys_map_code(*bdata->code), state);
+ 	}
+ }
+ 
+@@ -425,7 +454,8 @@ static irqreturn_t gpio_keys_gpio_isr(int irq, void *dev_id)
+ 			 * already released by the time we got interrupt
+ 			 * handler to run.
+ 			 */
+-			input_report_key(bdata->input, button->code, 1);
++			input_report_key(bdata->input,
++					 gpio_keys_map_code(button->code), 1);
+ 		}
+ 	}
+ 
+@@ -452,7 +482,7 @@ static enum hrtimer_restart gpio_keys_irq_timer(struct hrtimer *t)
+ 	guard(spinlock_irqsave)(&bdata->lock);
+ 
+ 	if (bdata->key_pressed) {
+-		input_report_key(input, *bdata->code, 0);
++		input_report_key(input, gpio_keys_map_code(*bdata->code), 0);
+ 		input_sync(input);
+ 		bdata->key_pressed = false;
+ 	}
+@@ -473,11 +503,11 @@ static irqreturn_t gpio_keys_irq_isr(int irq, void *dev_id)
+ 		if (bdata->button->wakeup)
+ 			pm_wakeup_event(bdata->input->dev.parent, 0);
+ 
+-		input_report_key(input, *bdata->code, 1);
++		input_report_key(input, gpio_keys_map_code(*bdata->code), 1);
+ 		input_sync(input);
+ 
+ 		if (!bdata->release_delay) {
+-			input_report_key(input, *bdata->code, 0);
++			input_report_key(input, gpio_keys_map_code(*bdata->code), 0);
+ 			input_sync(input);
+ 			goto out;
+ 		}
+@@ -651,7 +681,14 @@ static int gpio_keys_setup_key(struct platform_device *pdev,
+ 
+ 	bdata->code = &ddata->keymap[idx];
+ 	*bdata->code = button->code;
+-	input_set_capability(input, button->type ?: EV_KEY, *bdata->code);
++
++	if ((button->type ?: EV_KEY) == EV_KEY) {
++		input_set_capability(input, EV_KEY, *bdata->code);
++		input_set_capability(input, EV_KEY,
++				     gpio_keys_map_code(*bdata->code));
++	} else {
++		input_set_capability(input, button->type, *bdata->code);
++	}
+ 
+ 	/*
+ 	 * Install custom action to cancel release timer and
+diff --git a/drivers/input/keyboard/gpio_keys_polled.c b/drivers/input/keyboard/gpio_keys_polled.c
+index 4e7a366..345a949 100644
+--- a/drivers/input/keyboard/gpio_keys_polled.c
++++ b/drivers/input/keyboard/gpio_keys_polled.c
+@@ -13,6 +13,7 @@
+  */
+ 
+ #include <linux/kernel.h>
++#include <linux/jiffies.h>
+ #include <linux/module.h>
+ #include <linux/slab.h>
+ #include <linux/input.h>
+@@ -25,11 +26,17 @@
+ 
+ #define DRV_NAME	"gpio-keys-polled"
+ 
++/* Shared with gpio_keys.c so layout=0/1 applies to both input drivers. */
++extern unsigned int gpio_keys_map_code(unsigned int code);
++
+ struct gpio_keys_button_data {
+ 	struct gpio_desc *gpiod;
+ 	int last_state;
++	int reported_state;
+ 	int count;
+ 	int threshold;
++	bool held;
++	unsigned long release_at;
+ };
+ 
+ struct gpio_keys_polled_dev {
+@@ -47,6 +54,8 @@ static void gpio_keys_button_event(struct input_dev *input,
+ {
+ 	struct gpio_keys_polled_dev *bdev = input_get_drvdata(input);
+ 	unsigned int type = button->type ?: EV_KEY;
++	unsigned int code = type == EV_KEY ?
++			    gpio_keys_map_code(button->code) : button->code;
+ 
+ 	if (type == EV_REL) {
+ 		if (state) {
+@@ -59,7 +68,7 @@ static void gpio_keys_button_event(struct input_dev *input,
+ 			__set_bit(button->code, bdev->abs_axis_seen);
+ 		}
+ 	} else {
+-		input_event(input, type, button->code, state);
++		input_event(input, type, code, state);
+ 		input_sync(input);
+ 	}
+ }
+@@ -74,13 +83,50 @@ static void gpio_keys_polled_check_state(struct input_dev *input,
+ 	if (state < 0) {
+ 		dev_err(input->dev.parent,
+ 			"failed to get gpio state: %d\n", state);
+-	} else {
++	} else if (button->press_hold_ms) {
++		/*
++		 * Some keys (the Air Mini X line) only pulse low briefly.
++		 * Turn any pulse into a press held for press_hold_ms, and
++		 * extend the hold while more pulses arrive.
++		 */
++		if (state) {
++			bdata->release_at = jiffies +
++				msecs_to_jiffies(button->press_hold_ms);
++			if (!bdata->held) {
++				bdata->held = true;
++				gpio_keys_button_event(input, button, 1);
++			}
++		} else if (bdata->held &&
++			   time_after_eq(jiffies, bdata->release_at)) {
++			bdata->held = false;
++			gpio_keys_button_event(input, button, 0);
++		}
++	} else if ((button->type ?: EV_KEY) != EV_KEY) {
++		/* ABS/REL axes are reported every poll, as before. */
+ 		gpio_keys_button_event(input, button, state);
+ 
+ 		if (state != bdata->last_state) {
+ 			bdata->count = 0;
+ 			bdata->last_state = state;
+ 		}
++	} else {
++		/*
++		 * Real debounce: a key event is only reported after the raw
++		 * level has stayed unchanged for threshold polls.  Without
++		 * this, every noise pulse becomes a press/release pair.
++		 */
++		if (state != bdata->last_state) {
++			bdata->last_state = state;
++			bdata->count = 0;
++		} else if (bdata->count < bdata->threshold) {
++			bdata->count++;
++		}
++
++		if (bdata->count >= bdata->threshold &&
++		    state != bdata->reported_state) {
++			bdata->reported_state = state;
++			gpio_keys_button_event(input, button, state);
++		}
+ 	}
+ }
+ 
+@@ -96,14 +142,7 @@ static void gpio_keys_polled_poll(struct input_dev *input)
+ 	for (i = 0; i < pdata->nbuttons; i++) {
+ 		struct gpio_keys_button_data *bdata = &bdev->data[i];
+ 
+-		if (bdata->count < bdata->threshold) {
+-			bdata->count++;
+-			gpio_keys_button_event(input, &pdata->buttons[i],
+-					       bdata->last_state);
+-		} else {
+-			gpio_keys_polled_check_state(input, &pdata->buttons[i],
+-						     bdata);
+-		}
++		gpio_keys_polled_check_state(input, &pdata->buttons[i], bdata);
+ 	}
+ 
+ 	for_each_set_bit(i, input->relbit, REL_CNT) {
+@@ -191,6 +230,10 @@ gpio_keys_polled_get_devtree_pdata(struct device *dev)
+ 					     &button->debounce_interval))
+ 			button->debounce_interval = 5;
+ 
++		if (fwnode_property_read_u32(child, "press-hold-ms",
++					     &button->press_hold_ms))
++			button->press_hold_ms = 0;
++
+ 		button++;
+ 	}
+ 
+@@ -328,10 +371,19 @@ static int gpio_keys_polled_probe(struct platform_device *pdev)
+ 		}
+ 
+ 		bdata->last_state = -1;
++		bdata->reported_state = -1;
+ 		bdata->threshold = DIV_ROUND_UP(button->debounce_interval,
+ 						pdata->poll_interval);
++		if (bdata->threshold < 1)
++			bdata->threshold = 1;
+ 
+-		input_set_capability(input, type, button->code);
++		if (type == EV_KEY) {
++			input_set_capability(input, EV_KEY, button->code);
++			input_set_capability(input, EV_KEY,
++					     gpio_keys_map_code(button->code));
++		} else {
++			input_set_capability(input, type, button->code);
++		}
+ 		if (type == EV_ABS)
+ 			gpio_keys_polled_set_abs_params(input, pdata,
+ 							button->code);
+diff --git a/drivers/input/misc/rotary_encoder.c b/drivers/input/misc/rotary_encoder.c
+index f706e19..207fb4a 100644
+--- a/drivers/input/misc/rotary_encoder.c
++++ b/drivers/input/misc/rotary_encoder.c
+@@ -39,6 +39,7 @@ struct rotary_encoder {
+ 	u32 axis;
+ 	bool relative_axis;
+ 	bool rollover;
++	bool volume_keys;
+ 	enum rotary_encoder_encoding encoding;
+ 
+ 	unsigned int pos;
+@@ -73,6 +74,16 @@ static unsigned int rotary_encoder_get_state(struct rotary_encoder *encoder)
+ 
+ static void rotary_encoder_report_event(struct rotary_encoder *encoder)
+ {
++	if (encoder->volume_keys) {
++		int key = encoder->dir > 0 ? KEY_VOLUMEUP : KEY_VOLUMEDOWN;
++
++		input_report_key(encoder->input, key, 1);
++		input_sync(encoder->input);
++		input_report_key(encoder->input, key, 0);
++		input_sync(encoder->input);
++		return;
++	}
++
+ 	if (encoder->relative_axis) {
+ 		input_report_rel(encoder->input,
+ 				 encoder->axis, encoder->dir);
+@@ -209,6 +220,8 @@ static int rotary_encoder_probe(struct platform_device *pdev)
+ 
+ 	encoder->rollover =
+ 		device_property_read_bool(dev, "rotary-encoder,rollover");
++	encoder->volume_keys =
++		device_property_read_bool(dev, "rotary-encoder,volume-keys");
+ 
+ 	if (!device_property_present(dev, "rotary-encoder,encoding") ||
+ 	    !device_property_match_string(dev, "rotary-encoder,encoding",
+@@ -245,9 +258,12 @@ static int rotary_encoder_probe(struct platform_device *pdev)
+ 	input->name = pdev->name;
+ 	input->id.bustype = BUS_HOST;
+ 
+-	if (encoder->relative_axis)
++	if (encoder->volume_keys) {
++		input_set_capability(input, EV_KEY, KEY_VOLUMEUP);
++		input_set_capability(input, EV_KEY, KEY_VOLUMEDOWN);
++	} else if (encoder->relative_axis) {
+ 		input_set_capability(input, EV_REL, encoder->axis);
+-	else
++	} else
+ 		input_set_abs_params(input,
+ 				     encoder->axis, 0, encoder->steps, 0, 1);
+ 
+diff --git a/drivers/input/touchscreen/Kconfig b/drivers/input/touchscreen/Kconfig
+index 9b9ae8a..c2557c5 100644
+--- a/drivers/input/touchscreen/Kconfig
++++ b/drivers/input/touchscreen/Kconfig
+@@ -398,6 +398,17 @@ config TOUCHSCREEN_GOODIX
+ 	  To compile this driver as a module, choose M here: the
+ 	  module will be called goodix.
+ 
++config TOUCHSCREEN_SITRONIX_TS
++	tristate "Sitronix ST1633/ST7123 I2C touchscreen"
++	depends on I2C
++	depends on GPIOLIB || COMPILE_TEST
++	help
++	  Say Y here if you have a Sitronix ST1633i/ST7123 I2C
++	  touchscreen controller.
++
++	  To compile this driver as a module, choose M here: the
++	  module will be called sitronix_ts_i2c.
++
+ config TOUCHSCREEN_GOODIX_BERLIN_CORE
+ 	tristate
+ 
+@@ -484,6 +495,15 @@ config TOUCHSCREEN_HYNITRON_CST816X
+ 
+ 	  If unsure, say N.
+ 
++config TOUCHSCREEN_HYN
++	tristate "Hynitron CST66xx touchscreen (vendor hyn_ts)"
++	depends on I2C
++	help
++	  Say Y here to enable the Hynitron V2.11 hyn_ts driver,
++	  used by the AYANEO Pocket Air Mini (CST66xx at i2c0 0x5A).
++
++	  If unsure, say N.
++
+ 	  To compile this driver as a module, choose M here: the
+ 	  module will be called hynitron-cst816x.
+ 
+diff --git a/drivers/input/touchscreen/Makefile b/drivers/input/touchscreen/Makefile
+index bfd9de8..4f4ea85 100644
+--- a/drivers/input/touchscreen/Makefile
++++ b/drivers/input/touchscreen/Makefile
+@@ -44,6 +44,7 @@ obj-$(CONFIG_TOUCHSCREEN_EGALAX)	+= egalax_ts.o
+ obj-$(CONFIG_TOUCHSCREEN_EGALAX_SERIAL)	+= egalax_ts_serial.o
+ obj-$(CONFIG_TOUCHSCREEN_EXC3000)	+= exc3000.o
+ obj-$(CONFIG_TOUCHSCREEN_FUJITSU)	+= fujitsu_ts.o
++obj-$(CONFIG_TOUCHSCREEN_SITRONIX_TS)	+= sitronix_ts_i2c.o
+ obj-$(CONFIG_TOUCHSCREEN_GOODIX)	+= goodix_ts.o
+ obj-$(CONFIG_TOUCHSCREEN_GOODIX_BERLIN_CORE)	+= goodix_berlin_core.o
+ obj-$(CONFIG_TOUCHSCREEN_GOODIX_BERLIN_I2C)	+= goodix_berlin_i2c.o
+@@ -52,6 +53,7 @@ obj-$(CONFIG_TOUCHSCREEN_HIDEEP)	+= hideep.o
+ obj-$(CONFIG_TOUCHSCREEN_HIMAX_HX852X)	+= himax_hx852x.o
+ obj-$(CONFIG_TOUCHSCREEN_HYNITRON_CSTXXX)	+= hynitron_cstxxx.o
+ obj-$(CONFIG_TOUCHSCREEN_HYNITRON_CST816X)	+= hynitron-cst816x.o
++obj-$(CONFIG_TOUCHSCREEN_HYN)		+= hyn/
+ obj-$(CONFIG_TOUCHSCREEN_ILI210X)	+= ili210x.o
+ obj-$(CONFIG_TOUCHSCREEN_ILITEK)	+= ilitek_ts_i2c.o
+ obj-$(CONFIG_TOUCHSCREEN_IMAGIS)	+= imagis.o
+diff --git a/include/linux/gpio_keys.h b/include/linux/gpio_keys.h
+index e8d6dc2..2ea5655 100644
+--- a/include/linux/gpio_keys.h
++++ b/include/linux/gpio_keys.h
+@@ -17,6 +17,7 @@ struct device;
+  * @wakeup:		configure the button as a wake-up source
+  * @wakeup_event_action:	event action to trigger wakeup
+  * @debounce_interval:	debounce ticks interval in msecs
++ * @press_hold_ms:	minimum press duration in msecs (polled driver)
+  * @can_disable:	%true indicates that userspace is allowed to
+  *			disable button via sysfs
+  * @value:		axis value for %EV_ABS
+@@ -34,6 +35,7 @@ struct gpio_keys_button {
+ 	int wakeup;
+ 	int wakeup_event_action;
+ 	int debounce_interval;
++	unsigned int press_hold_ms;
+ 	bool can_disable;
+ 	int value;
+ 	unsigned int irq;
+diff --git a/include/linux/of_gpio.h b/include/linux/of_gpio.h
+new file mode 100644
+index 0000000..eebeeff
+--- /dev/null
++++ b/include/linux/of_gpio.h
+@@ -0,0 +1,15 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _LINUX_OF_GPIO_COMPAT_H
++#define _LINUX_OF_GPIO_COMPAT_H
++#include <linux/of.h>
++#include <linux/errno.h>
++/* Compatibility shim for the vendor MT6785 tree.  The legacy integer GPIO
++ * API was removed from recent kernels; until the caller is converted use a
++ * non-fatal negative value. */
++static inline int of_get_named_gpio(const struct device_node *np,
++				    const char *propname, int index)
++{
++	(void)np; (void)propname; (void)index;
++	return -ENOSYS;
++}
++#endif

@@ -1,0 +1,12 @@
+#!/bin/sh
+# 手动更新一次 Steam 客户端，然后退出。
+#
+# 正常大屏启动会带 -noverifyfiles/-nobootstrapupdate，避免每次开机都做
+# 3.4 GiB 全量校验。需要更新客户端时运行本脚本；下一次正常启动会使用
+# 更新后的客户端。
+set -eu
+
+unset WAYLAND_DISPLAY
+export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+
+exec /usr/bin/steam -steamdeck -steampal -steamos3 -gamepadui -exitsteam

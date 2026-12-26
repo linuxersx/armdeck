@@ -1,0 +1,11 @@
+#!/bin/bash
+# armdeck-osp — Deck UI 的时区选择器调用本助手（而不是直接调 timedatectl）。
+# 缺失时选择会静默失效（127）。
+#
+# 它以普通用户 armdeck 身份运行，因此需要 /etc/polkit-1/rules.d/50-armdeck-osp.rules
+# 授予 wheel 组免密执行 org.freedesktop.timedate1.*。
+set -u
+tz="${1:-}"
+[ -n "${tz}" ]                     || { echo "usage: steamos-set-timezone <Area/City>" >&2; exit 1; }
+[ -e "/usr/share/zoneinfo/${tz}" ] || { echo "steamos-set-timezone: 未知时区: ${tz}" >&2; exit 1; }
+exec timedatectl set-timezone "${tz}"

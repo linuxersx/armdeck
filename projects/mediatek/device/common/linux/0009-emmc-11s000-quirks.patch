@@ -1,0 +1,167 @@
+--- a/drivers/mmc/core/block.c
++++ b/drivers/mmc/core/block.c
+@@ -926,6 +926,18 @@
+ 
+ 	if (mmc_card_mmc(card)) {
+ 		u8 part_config = card->ext_csd.part_config;
++
++		/*
++		 * 11S000 eMMC: avoid a redundant PART_CONFIG switch. LK's
++		 * mmc_switch_part() checks the card's EXT_CSD access bits and
++		 * returns without a CMD6 when already in the requested
++		 * partition; mirror that here by resyncing the software state.
++		 */
++		if ((part_config & EXT_CSD_PART_CONFIG_ACC_MASK) ==
++		    (part_type & EXT_CSD_PART_CONFIG_ACC_MASK)) {
++			main_md->part_curr = part_type;
++			return 0;
++		}
+ 
+ 		ret = mmc_blk_part_switch_pre(card, part_type);
+ 		if (ret)
+--- a/drivers/mmc/core/mmc.c
++++ b/drivers/mmc/core/mmc.c
+@@ -1890,7 +1890,35 @@
+ 	 * sudden power failure tests. Let's extend the timeout to a minimum of
+ 	 * DEFAULT_CACHE_EN_TIMEOUT_MS and do it for all cards.
+ 	 */
+-	if (card->ext_csd.cache_size > 0) {
++	if (card->cid.manfid == 0x2f &&
++	    !memcmp(card->cid.prod_name, "11S000", 6)) {
++		unsigned int timeout_ms = MIN_CACHE_EN_TIMEOUT_MS;
++
++		timeout_ms = max(card->ext_csd.generic_cmd6_time, timeout_ms);
++		/*
++		 * 11S000 eMMC: LK never enables the internal cache or
++		 * background operations on this card; keep both off here to
++		 * avoid extra internal work. The card also reports
++		 * CACHE_SIZE=0 while CACHE_CONTROL is still set, so force it
++		 * clear explicitly.
++		 */
++		err = mmc_switch(card, EXT_CSD_CMD_SET_NORMAL,
++				 EXT_CSD_CACHE_CTRL, 0, timeout_ms);
++		if (err && err != -EBADMSG)
++			pr_warn("%s: failed to disable cache (%d)\n",
++				mmc_hostname(card->host), err);
++		card->ext_csd.cache_ctrl = 0;
++
++		if (card->ext_csd.bkops) {
++			err = mmc_switch(card, EXT_CSD_CMD_SET_NORMAL,
++					 EXT_CSD_BKOPS_EN, 0, timeout_ms);
++			if (err && err != -EBADMSG)
++				pr_warn("%s: failed to disable BKOPS (%d)\n",
++					mmc_hostname(card->host), err);
++			card->ext_csd.man_bkops_en = 0;
++			card->ext_csd.auto_bkops_en = 0;
++		}
++	} else if (card->ext_csd.cache_size > 0) {
+ 		unsigned int timeout_ms = MIN_CACHE_EN_TIMEOUT_MS;
+ 
+ 		timeout_ms = max(card->ext_csd.generic_cmd6_time, timeout_ms);
+--- a/drivers/mmc/core/quirks.h
++++ b/drivers/mmc/core/quirks.h
+@@ -145,6 +145,16 @@
+ 	 */
+ 	MMC_FIXUP("Q2J54A", CID_MANFID_MICRON, 0x014e, add_quirk_mmc,
+ 		  MMC_QUIRK_TRIM_BROKEN | MMC_QUIRK_BROKEN_CACHE_FLUSH),
++
++	/*
++	 * Air Mini / Konkr 11S000 eMMC: switching to the boot or RPMB
++	 * partition hangs the card (CMD6 PART_CONFIG never completes), and
++	 * the cache flush CMD6 can also wedge it.  Linux does not need the
++	 * boot/RPMB block devices, so hide them and skip cache flushes.
++	 */
++	MMC_FIXUP("11S000", 0x2f, CID_OEMID_ANY, add_quirk_mmc,
++		  MMC_QUIRK_BROKEN_CACHE_FLUSH |
++		  MMC_QUIRK_NO_BOOT_PARTITIONS),
+ 
+ 	/*
+ 	 * Kingston EMMC04G-M627 advertises TRIM but it does not seems to
+--- a/drivers/mmc/host/mtk-sd.c
++++ b/drivers/mmc/host/mtk-sd.c
+@@ -2699,9 +2699,22 @@
+ {
+ 	struct msdc_host *host = mmc_priv(mmc);
+ 
++	/*
++	 * Vendor msdc_card_reset() pulses the card reset, waits for the
++	 * card to settle, then re-inits the host controller and I/O. The
++	 * plain EMMC_IOCON pulse is not enough on this eMMC: after a stuck
++	 * busy the controller must be rebuilt too, otherwise the mmc core
++	 * reports "recovery failed" and the card stays dead.
++	 */
++	/* Vendor msdc_card_reset() keeps RST_n low much longer than 10us
++	 * and then restores I/O + host state. 10us is not enough to clear
++	 * a stuck eMMC busy state; use a 1ms low pulse. */
+ 	sdr_set_bits(host->base + EMMC_IOCON, 1);
+-	udelay(10); /* 10us is enough */
++	msleep(1);
+ 	sdr_clr_bits(host->base + EMMC_IOCON, 1);
++	usleep_range(1000, 2000);
++	msdc_ops_set_ios(mmc, &mmc->ios);
++	msdc_init_hw(host);
+ }
+ 
+ static void msdc_ack_sdio_irq(struct mmc_host *mmc)
+@@ -3178,6 +3191,14 @@
+ 	pm_runtime_set_autosuspend_delay(host->dev, MTK_MMC_AUTOSUSPEND_DELAY);
+ 	pm_runtime_use_autosuspend(host->dev);
+ 	pm_runtime_enable(host->dev);
++	/*
++	 * 11S000 eMMC: the card stops answering after the host has gone
++	 * through runtime suspend/resume (clock gate + register save/restore)
++	 * a few times, then only a cold power cycle recovers it. Keep the
++	 * eMMC controller runtime-active so the card clock never stops.
++	 */
++	if (mmc->caps & MMC_CAP_NONREMOVABLE)
++		pm_runtime_forbid(host->dev);
+ 	ret = mmc_add_host(mmc);
+ 
+ 	if (ret)
+--- a/block/partitions/efi.c
++++ b/block/partitions/efi.c
+@@ -480,7 +480,7 @@
+ compare_gpts(gpt_header *pgpt, gpt_header *agpt, u64 lastlba)
+ {
+ 	int error_found = 0;
+-	if (!pgpt || !agpt)
++	if (!pgpt || !agpt || pgpt == agpt)
+ 		return;
+ 	if (le64_to_cpu(pgpt->my_lba) != le64_to_cpu(agpt->alternate_lba)) {
+ 		pr_warn("GPT:Primary header LBA != Alt. header alternate_lba\n");
+@@ -613,10 +613,18 @@
+ 
+ 	good_pgpt = is_gpt_valid(state, GPT_PRIMARY_PARTITION_TABLE_LBA,
+ 				 &pgpt, &pptes);
+-        if (good_pgpt)
+-		good_agpt = is_gpt_valid(state,
+-					 le64_to_cpu(pgpt->alternate_lba),
+-					 &agpt, &aptes);
++	/*
++	 * 11S000 eMMC: the alternate GPT sits in the last sectors of the
++	 * card. Trust a valid primary and alias the alternate instead of
++	 * issuing that end-of-card read. compare_gpts() and the frees below
++	 * are adjusted for the alias; a corrupt primary still falls through
++	 * to the force_gpt/alternative_gpt_sector paths.
++	 */
++        if (good_pgpt) {
++		good_agpt = 1;
++		agpt = pgpt;
++		aptes = pptes;
++	}
+         if (!good_agpt && force_gpt)
+                 good_agpt = is_gpt_valid(state, lastlba, &agpt, &aptes);
+ 
+@@ -640,8 +648,10 @@
+         if (good_pgpt) {
+                 *gpt  = pgpt;
+                 *ptes = pptes;
+-                kfree(agpt);
+-                kfree(aptes);
++                if (agpt != pgpt)
++                        kfree(agpt);
++                if (aptes != pptes)
++                        kfree(aptes);
+ 		if (!good_agpt)
+                         pr_warn("Alternate GPT is invalid, using primary GPT.\n");
+                 return 1;

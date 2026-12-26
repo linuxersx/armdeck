@@ -1,0 +1,11 @@
+// armdeck-usb-mtp — 允许桌面会话用户免密切换 USB MTP。
+//
+// 太极设置页通过 pkexec /usr/libexec/armdeck-usb-mtp on|off 控制。
+// 不放开会导致大屏会话里根本弹不出密码框，开关静默失败。
+polkit.addRule(function(action, subject) {
+    if (action.id == "org.freedesktop.policykit.exec" &&
+        action.lookup("program") == "/usr/libexec/armdeck-usb-mtp" &&
+        subject.isInGroup("wheel")) {
+        return polkit.Result.YES;
+    }
+});

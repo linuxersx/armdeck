@@ -1,0 +1,18 @@
+# Disable asynchronous device suspend/resume (pm_async=0).
+#
+# Some AYANEO gamepads sit behind a USB controller shared with a keyboard
+# interface. Parallel async resume can race the two interfaces and leave the
+# gamepad disconnected after wakeup. Keeping PM operations ordered avoids the
+# race without patching the kernel default.
+[Unit]
+Description=Disable async suspend/resume (pm_async=0)
+After=local-fs.target
+Before=sleep.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'echo 0 > /sys/power/pm_async'
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,51 @@
+#!/bin/bash
+# =============================================================================
+# armdeck-grow-overlay —— 首启把 ARMDECK_OVERLAY 持久层扩满磁盘尾部
+#
+# 整盘镜像的第三分区只有 1G（分区表在构建时固定），而实际 SD 卡/存储通常大得多。
+# 装机后首次启动由 armdeck-grow-overlay.service 调本脚本：
+#   1. 从 /armdeck_root 反查它所在的分区与磁盘
+#   2. 算出该分区末尾到磁盘末尾还差多少（即尾部未分配空间）
+#   3. sfdisk 把该分区扩到最大（分区表尾结构会被自动调整）
+#   4. partx 让内核重读分区表、resize2fs 在线扩容 ext4
+#
+# 幂等：尾部差距小于阈值就直接退出；第 3 步只改分区表、不碰数据。
+# 安全：只处理「挂载在 /armdeck_root 的那个分区」——它必须是磁盘的最后一个分区，
+#       否则尾部差距会小于阈值而自然跳过。
+# =============================================================================
+set -euo pipefail
+
+MOUNT="/armdeck_root"
+# 尾部至少留这么多扇区（512B）才值得扩：256MiB。
+# 取值偏小，是为了在 14G 的整盘镜像（尾部约 1G）上也能验证扩容逻辑。
+THRESHOLD_SECTORS=$((256 * 1024 * 1024 / 512))
+
+src="$(findmnt -no SOURCE "$MOUNT" 2>/dev/null || true)"
+[ -b "$src" ] || { echo "armdeck-grow-overlay: $MOUNT 不是块设备（$src），跳过"; exit 0; }
+
+part="$(basename "$src")"
+partno="$(cat "/sys/class/block/$part/partition" 2>/dev/null || true)"
+disk="$(lsblk -no PKNAME "$src" 2>/dev/null | head -1 || true)"
+[ -n "$partno" ] && [ -n "$disk" ] || { echo "armdeck-grow-overlay: 无法确定 $src 的分区/磁盘，跳过"; exit 0; }
+
+diskdev="/dev/$disk"
+[ -b "$diskdev" ] || { echo "armdeck-grow-overlay: $diskdev 不存在，跳过"; exit 0; }
+
+part_start="$(cat "/sys/class/block/$part/start")"
+part_size="$(cat "/sys/class/block/$part/size")"
+disk_sectors="$(blockdev --getsz "$diskdev")"
+gap=$(( disk_sectors - part_start - part_size ))
+
+if [ "$gap" -lt "$THRESHOLD_SECTORS" ]; then
+  echo "armdeck-grow-overlay: $src 尾部仅 ${gap} 扇区未分配，无需扩容"
+  exit 0
+fi
+
+echo "armdeck-grow-overlay: 扩容 $src（p$partno，+${gap} 扇区）"
+# --no-reread：这张分区表内核正在用，重读交给下面的 partx 单独做，避免 sfdisk 重读
+# 时 EBUSY。sfdisk 同时会维护盘尾的分区表结构。
+echo ", +" | sfdisk -N "$partno" --no-reread -f "$diskdev"
+partx -u -n "$partno" "$diskdev" || partprobe "$diskdev" || true
+resize2fs "$src"
+sync
+echo "armdeck-grow-overlay: 完成"

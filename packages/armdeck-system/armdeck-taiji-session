@@ -1,0 +1,18 @@
+#!/bin/sh
+# Decky Loader 只属于 Steam 会话；进入太极前停掉，避免占用数百 MB。
+if command -v systemctl >/dev/null 2>&1; then
+    systemctl stop plugin_loader.service >/dev/null 2>&1 || true
+    systemctl stop armdeck-decky-ui.path >/dev/null 2>&1 || true
+fi
+# Taiji 会话入口：按机型 DTB gamepad-layout 自动选择虚拟手柄
+# （任天堂布局→switch-pro，Xbox 布局→xbox360），保证 evdev/js 与
+# 按键丝印语义和机型一致。
+if [ -x /usr/local/bin/armdeck-gamepad-profile ]; then
+    /usr/local/bin/armdeck-gamepad-profile auto >/dev/null 2>&1 || true
+fi
+# Taiji 会话专用：电源键短按息屏/亮屏。长按仍交给 taiji-hotkeyd 的
+# 电源菜单。只在这个会话里启动，不初始化全局 logind 行为。
+if [ -x /usr/libexec/armdeck-screen-off ]; then
+    /usr/libexec/armdeck-screen-off >/dev/null 2>&1 &
+fi
+exec /usr/libexec/taiji/taiji-compositor-session

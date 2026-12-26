@@ -1,0 +1,23 @@
+[Unit]
+Description=ArmDeck Snapdragon Sensor Core (IMU) FastRPC listener
+Documentation=https://github.com/linux-msm/hexagonrpc
+After=local-fs.target sound.target armdeck-audio-setup.service
+Wants=sound.target
+
+[Service]
+Type=simple
+# QCOM only: Snapdragon Sensor Core needs ADSP FastRPC; skip on MTK even if
+# this unit is enabled in a shared rootfs. armdeck-audio-setup.service brings
+# up QCOM ADSP before this unit runs.
+ExecCondition=/bin/sh -c 'grep -qa "qcom," /sys/firmware/devicetree/base/compatible'
+ExecStart=/usr/libexec/armdeck-ssc
+# SensorsPD 只能附加一次；进程退出后不自动重启，等下次开机。
+Restart=no
+# 必须 root：/dev/fastrpc-adsp 是 0600，且配置目录要在 /run 下准备。
+User=root
+# libssc/qrtr 不走 systemd 的网络限制；hexagonrpcd 只需要 unix 套接字和
+# fastrpc 字符设备。保留默认 sandbox，避免 AF_QIPCRTR 被拦。
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

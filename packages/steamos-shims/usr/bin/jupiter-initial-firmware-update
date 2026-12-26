@@ -1,0 +1,12 @@
+#!/bin/bash
+# armdeck-osp — 开机固件更新钩子（jupiter-initial-firmware-update）。
+#
+# Steam 首启会执行 `<cmd> check`（见 console_log.txt：
+#   "Command line is already escaped: ... jupiter-initial-firmware-update check"）。
+# 本机（AYANEO Pocket Ace / SM8550）没有 jupiter 平台的初始固件更新流程，命令不存在
+# 时返回 127，Steam 记一条 "jupiter-initial-firmware-update check returned: 127"，
+# 并把它当成固件检查失败。
+#
+# 退出码约定与 jupiter-biosupdate 相同：0 = 无更新，不是 steamos-update 的 7。
+# 故这里一律 exit 0（"无需初始固件更新"，让 OOBE 顺畅通过）。
+exit 0
