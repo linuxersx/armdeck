@@ -21,6 +21,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/ioctl.h>
 #include <sys/mount.h>
 #include <sys/reboot.h>
@@ -292,7 +293,11 @@ static int jfind(const char *js, jtok *tok, int ntok, int obj, const char *key)
     for (i = 0; i + 1 < ntok; i++) {
         if (tok[i].parent == obj && tok[i].type == JT_STRING &&
             jtok_streq(js, &tok[i], key)) {
-            return i + 1;
+            /* 只接受对象键（后跟冒号），避免把字符串值误当成同名键。
+             * Only accept object keys (followed by colon), not string values. */
+            int p = tok[i].end + 1;
+            while (js[p] == ' ' || js[p] == '\t' || js[p] == '\r' || js[p] == '\n') p++;
+            if (js[p] == ':') return i + 1;
         }
     }
     return -1;
@@ -313,6 +318,14 @@ static int jget_int(const char *js, jtok *tok, int ntok, int obj,
     int t = jfind(js, tok, ntok, obj, key);
     if (t < 0) return -1;
     return jtok_int(js, &tok[t], out);
+}
+
+static int jget_bool(const char *js, jtok *tok, int ntok, int obj,
+                     const char *key)
+{
+    int t = jfind(js, tok, ntok, obj, key);
+    if (t < 0) return 0;
+    return jtok_bool(js, &tok[t]);
 }
 
 /* ---------------- manifest ---------------- */
@@ -825,6 +838,522 @@ static void fmt_mb(char *out, size_t n, long long bytes)
     if (bytes < 0) snprintf(out, n, "?");
     else snprintf(out, n, "%.0f MB", (double)bytes / 1048576.0);
 }
+
+/* ---------------- 在线更新：状态 / 更新源 / 下载 ---------------- */
+/* Online update: status JSON, feed parsing, download and verification. */
+#define STATUS_JSON RUN_BASE "/status.json"
+#define MAX_ONLINE_ASSETS 16
+#define ONLINE_FEED_DEFAULT "https://github.com/linuxersx/armdeck/releases/latest/download/armdeck-update.json"
+
+typedef struct {
+    char state[32];
+    char mode[32];
+    char version[64];
+    char message[256];
+    char error[256];
+    char source[PATH_MAX];
+    int progress;
+    int reboot_required;
+    int requires_recovery;
+    int active;
+} UpdateStatus;
+
+static UpdateStatus g_status;
+
+static void json_esc_buf(const char *s, char *out, size_t n)
+{
+    size_t o = 0;
+    if (!n) return;
+    if (!s) s = "";
+    for (; *s && o + 8 < n; s++) {
+        unsigned char c = (unsigned char)*s;
+        if (c == '"' || c == '\\') { out[o++] = '\\'; out[o++] = (char)c; }
+        else if (c == '\n') { out[o++] = '\\'; out[o++] = 'n'; }
+        else if (c == '\r') { out[o++] = '\\'; out[o++] = 'r'; }
+        else if (c == '\t') { out[o++] = '\\'; out[o++] = 't'; }
+        else if (c < 0x20) { o += (size_t)snprintf(out + o, n - o, "\\u%04x", c); }
+        else out[o++] = (char)c;
+    }
+    out[o] = 0;
+}
+
+static void status_write_file(void)
+{
+    char emode[128], ever[256], emsg[1024], eerr[1024], esrc[PATH_MAX * 2];
+    json_esc_buf(g_status.mode, emode, sizeof(emode));
+    json_esc_buf(g_status.version, ever, sizeof(ever));
+    json_esc_buf(g_status.message, emsg, sizeof(emsg));
+    json_esc_buf(g_status.error, eerr, sizeof(eerr));
+    json_esc_buf(g_status.source, esrc, sizeof(esrc));
+    char buf[PATH_MAX * 2 + 4096];
+    snprintf(buf, sizeof(buf),
+        "{\"schema\":1,\"state\":\"%s\",\"mode\":\"%s\",\"version\":\"%s\","
+        "\"message\":\"%s\",\"error\":%s%s%s,\"source\":\"%s\",\"progress\":%d,"
+        "\"reboot_required\":%s,\"requires_recovery\":%s}\n",
+        g_status.state, emode, ever, emsg,
+        g_status.error[0] ? "\"" : "", g_status.error[0] ? eerr : "null",
+        g_status.error[0] ? "\"" : "", esrc, g_status.progress,
+        g_status.reboot_required ? "true" : "false",
+        g_status.requires_recovery ? "true" : "false");
+    mkdir_p(RUN_BASE, 0755);
+    write_atomic_text(STATUS_JSON, buf);
+}
+
+static void status_set(const char *state, const char *mode, const char *version,
+                       int progress, const char *message, const char *error,
+                       const char *source, int reboot_required, int requires_recovery)
+{
+    memset(&g_status, 0, sizeof(g_status));
+    g_status.active = 1;
+    snprintf(g_status.state, sizeof(g_status.state), "%s", state ? state : "idle");
+    snprintf(g_status.mode, sizeof(g_status.mode), "%s", mode ? mode : "none");
+    snprintf(g_status.version, sizeof(g_status.version), "%s", version ? version : "");
+    snprintf(g_status.message, sizeof(g_status.message), "%s", message ? message : "");
+    snprintf(g_status.error, sizeof(g_status.error), "%s", error ? error : "");
+    snprintf(g_status.source, sizeof(g_status.source), "%s", source ? source : "");
+    g_status.progress = progress < 0 ? 0 : (progress > 100 ? 100 : progress);
+    g_status.reboot_required = reboot_required ? 1 : 0;
+    g_status.requires_recovery = requires_recovery ? 1 : 0;
+    status_write_file();
+}
+
+static void status_clear(void)
+{
+    memset(&g_status, 0, sizeof(g_status));
+    unlink(STATUS_JSON);
+}
+
+typedef struct {
+    char mode[32];
+    char version[64];
+    char min_version[64];
+    char url[2048];
+    char sha[65];
+    long long size;
+    long long layout;
+    char notes[512];
+} OnlineAsset;
+
+typedef struct {
+    char version[64];
+    char min_version[64];
+    char notes[512];
+    OnlineAsset assets[MAX_ONLINE_ASSETS];
+    int count;
+} OnlineFeed;
+
+static int online_valid_sha256(const char *s)
+{
+    if (!s || strlen(s) != 64) return 0;
+    for (const char *p = s; *p; p++)
+        if (!isxdigit((unsigned char)*p)) return 0;
+    return 1;
+}
+
+static char *trim_in_place(char *s)
+{
+    while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') s++;
+    size_t n = strlen(s);
+    while (n > 0 && (s[n-1] == ' ' || s[n-1] == '\t' || s[n-1] == '\r' || s[n-1] == '\n'))
+        s[--n] = 0;
+    if (n >= 2 && ((s[0] == '"' && s[n-1] == '"') || (s[0] == '\'' && s[n-1] == '\''))) {
+        s[n-1] = 0;
+        s++;
+    }
+    return s;
+}
+
+static const char *online_feed_url(char *out, size_t n)
+{
+    const char *e = getenv("ARMDECK_UPDATE_URL");
+    if (!e || !e[0]) e = getenv("ARMDECK_UPDATE_FEED");
+    if (e && e[0]) { snprintf(out, n, "%s", e); return out; }
+    const char *cfgs[] = { "/etc/armdeck/update.conf", "/etc/armdeck-update.conf", NULL };
+    for (int i = 0; cfgs[i]; i++) {
+        FILE *f = fopen(cfgs[i], "r");
+        if (!f) continue;
+        char line[2048];
+        while (fgets(line, sizeof(line), f)) {
+            char *p = line;
+            while (*p == ' ' || *p == '\t') p++;
+            if (*p == '#' || !*p || *p == '\n' || *p == '\r') continue;
+            char *eq = strchr(p, '=');
+            if (!eq) continue;
+            *eq = 0;
+            char *key = trim_in_place(p);
+            char *val = trim_in_place(eq + 1);
+            if (!strcmp(key, "URL") || !strcmp(key, "FEED")) {
+                if (*val) { snprintf(out, n, "%s", val); fclose(f); return out; }
+            }
+        }
+        fclose(f);
+    }
+    snprintf(out, n, "%s", ONLINE_FEED_DEFAULT);
+    return out;
+}
+
+static int online_asset_parse(const char *js, jtok *tok, int nt, int obj,
+                              OnlineFeed *f, OnlineAsset *a)
+{
+    memset(a, 0, sizeof(*a));
+    jget_str(js, tok, nt, obj, "mode", a->mode, sizeof(a->mode));
+    jget_str(js, tok, nt, obj, "version", a->version, sizeof(a->version));
+    jget_str(js, tok, nt, obj, "url", a->url, sizeof(a->url));
+    jget_str(js, tok, nt, obj, "sha256", a->sha, sizeof(a->sha));
+    jget_int(js, tok, nt, obj, "size", &a->size);
+    jget_int(js, tok, nt, obj, "layout", &a->layout);
+    jget_str(js, tok, nt, obj, "notes", a->notes, sizeof(a->notes));
+    if (!a->version[0]) snprintf(a->version, sizeof(a->version), "%s", f->version);
+    if (!a->notes[0]) snprintf(a->notes, sizeof(a->notes), "%s", f->notes);
+    if (!a->mode[0] || !a->version[0] || !a->url[0] || !a->sha[0]) return -1;
+    if (strcmp(a->mode, "esp") && strcmp(a->mode, "armdecksys") && strcmp(a->mode, "image"))
+        return -1;
+    if (!online_valid_sha256(a->sha)) return -1;
+    for (char *p = a->sha; *p; p++) *p = (char)tolower((unsigned char)*p);
+    if (a->layout <= 0) a->layout = 2;
+    if (a->size < 0) a->size = 0;
+    return 0;
+}
+
+static int online_feed_parse(const char *js, size_t len, OnlineFeed *f)
+{
+    jtok tok[4096];
+    memset(f, 0, sizeof(*f));
+    int nt = jparse(js, (int)len, tok, (int)(sizeof(tok) / sizeof(tok[0])));
+    if (nt <= 0 || tok[0].type != JT_OBJECT) return -1;
+    jget_str(js, tok, nt, 0, "version", f->version, sizeof(f->version));
+    jget_str(js, tok, nt, 0, "min_version", f->min_version, sizeof(f->min_version));
+    jget_str(js, tok, nt, 0, "notes", f->notes, sizeof(f->notes));
+    int arr = jfind(js, tok, nt, 0, "assets");
+    if (arr >= 0 && tok[arr].type == JT_ARRAY) {
+        for (int i = 0; i < nt && f->count < MAX_ONLINE_ASSETS; i++) {
+            if (tok[i].parent != arr || tok[i].type != JT_OBJECT) continue;
+            OnlineAsset a;
+            if (online_asset_parse(js, tok, nt, i, f, &a) == 0)
+                f->assets[f->count++] = a;
+        }
+    } else {
+        OnlineAsset a;
+        if (online_asset_parse(js, tok, nt, 0, f, &a) == 0)
+            f->assets[f->count++] = a;
+    }
+    return f->count > 0 ? 0 : -1;
+}
+
+static int curl_fetch_feed(const char *url, const char *out, char *err, size_t errsz)
+{
+    const char *allow = getenv("ARMDECK_UPDATE_ALLOW_HTTP");
+    int insecure = allow && allow[0] && strcmp(allow, "0");
+    pid_t pid = fork();
+    if (pid < 0) { snprintf(err, errsz, "fork failed"); return -1; }
+    if (pid == 0) {
+        const char *argv[32];
+        int k = 0;
+        argv[k++] = "curl";
+        argv[k++] = "-q";
+        argv[k++] = "-fsSL";
+        argv[k++] = "--connect-timeout";
+        argv[k++] = "8";
+        argv[k++] = "--max-time";
+        argv[k++] = "20";
+        if (!insecure) {
+            argv[k++] = "--proto";
+            argv[k++] = "=https";
+            argv[k++] = "--proto-redir";
+            argv[k++] = "=https";
+        }
+        argv[k++] = "-H";
+        argv[k++] = "Accept: application/json";
+        argv[k++] = "-o";
+        argv[k++] = out;
+        argv[k++] = url;
+        argv[k] = NULL;
+        execvp("curl", (char *const *)argv);
+        _exit(127);
+    }
+    int st = 0;
+    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+    if (WIFEXITED(st) && WEXITSTATUS(st) == 0) return 0;
+    if (WIFEXITED(st))
+        snprintf(err, errsz, "获取更新源失败（curl 退出码 %d）", WEXITSTATUS(st));
+    else
+        snprintf(err, errsz, "获取更新源失败");
+    return -1;
+}
+
+static int online_feed_load(OnlineFeed *f, char *feed_url, size_t feed_url_sz,
+                            char *err, size_t errsz)
+{
+    memset(f, 0, sizeof(*f));
+    online_feed_url(feed_url, feed_url_sz);
+    char *buf = NULL;
+    size_t len = 0;
+    if (!strncmp(feed_url, "file://", 7)) {
+        if (read_file_alloc(feed_url + 7, &buf, &len, 2 * 1024 * 1024) != 0) {
+            snprintf(err, errsz, "读取更新源失败: %s", feed_url);
+            return -1;
+        }
+    } else if (!strncmp(feed_url, "https://", 8) || !strncmp(feed_url, "http://", 7)) {
+        mkdir_p(RUN_BASE, 0755);
+        char tmp[PATH_MAX];
+        snprintf(tmp, sizeof(tmp), "%s/feed-%ld.tmp", RUN_BASE, (long)getpid());
+        unlink(tmp);
+        if (curl_fetch_feed(feed_url, tmp, err, errsz) != 0) {
+            unlink(tmp);
+            return -1;
+        }
+        if (read_file_alloc(tmp, &buf, &len, 2 * 1024 * 1024) != 0) {
+            unlink(tmp);
+            snprintf(err, errsz, "读取更新源失败");
+            return -1;
+        }
+        unlink(tmp);
+    } else {
+        snprintf(err, errsz, "不支持的更新源地址");
+        return -1;
+    }
+    int rc = online_feed_parse(buf, len, f);
+    free(buf);
+    if (rc != 0) {
+        snprintf(err, errsz, "更新源 JSON 格式错误或没有有效条目");
+        return -1;
+    }
+    return 0;
+}
+
+static int online_select_asset(const OnlineFeed *f, const char *want_url,
+                               const char *want_mode, const char *want_version,
+                               OnlineAsset *out)
+{
+    const OnlineAsset *best = NULL;
+    if (want_url || want_mode || want_version) {
+        for (int i = 0; i < f->count; i++) {
+            const OnlineAsset *a = &f->assets[i];
+            if (want_url && strcmp(a->url, want_url) != 0) continue;
+            if (want_mode && *want_mode && strcmp(a->mode, want_mode) != 0) continue;
+            if (want_version && *want_version && strcmp(a->version, want_version) != 0) continue;
+            best = a;
+            break;
+        }
+    } else {
+        const char *prio[] = { "armdecksys", "esp", "image", NULL };
+        for (int p = 0; prio[p] && !best; p++) {
+            for (int i = 0; i < f->count; i++) {
+                const OnlineAsset *a = &f->assets[i];
+                if (strcmp(a->mode, prio[p]) != 0) continue;
+                if (!strcmp(a->mode, "image") && !image_update_enabled()) continue;
+                if (!best || strcmp(a->version, best->version) > 0) best = a;
+            }
+        }
+        if (!best) {
+            for (int i = 0; i < f->count; i++) {
+                if (!strcmp(f->assets[i].mode, "image")) { best = &f->assets[i]; break; }
+            }
+        }
+    }
+    if (!best) return -1;
+    *out = *best;
+    return 0;
+}
+
+static int copy_file_with_progress(const char *src, const char *dst,
+                                   const OnlineAsset *a, char *err, size_t errsz)
+{
+    int in = open(src, O_RDONLY | O_CLOEXEC);
+    if (in < 0) { snprintf(err, errsz, "打开更新包失败: %s", src); return -1; }
+    struct stat st;
+    long long total = (fstat(in, &st) == 0) ? (long long)st.st_size : a->size;
+    int out = open(dst, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (out < 0) { close(in); snprintf(err, errsz, "创建下载文件失败"); return -1; }
+    char buf[1 << 20];
+    long long done = 0;
+    int lastpct = -1;
+    ssize_t n;
+    int rc = 0;
+    while ((n = read(in, buf, sizeof(buf))) > 0) {
+        ssize_t off = 0;
+        while (off < n) {
+            ssize_t w = write(out, buf + off, (size_t)(n - off));
+            if (w <= 0) { rc = -1; break; }
+            off += w;
+        }
+        if (rc) break;
+        done += n;
+        int pct = total > 0 ? 2 + (int)(58.0 * (double)done / (double)total) : 30;
+        if (pct != lastpct) {
+            char d[128];
+            snprintf(d, sizeof(d), "%.1f / %.1f MB", (double)done / 1048576.0,
+                     (double)total / 1048576.0);
+            status_set("downloading", a->mode, a->version, pct, "正在下载更新包",
+                       NULL, a->url, 0, !strcmp(a->mode, "armdecksys"));
+            lastpct = pct;
+        }
+    }
+    if (n < 0) rc = -1;
+    fsync(out);
+    close(out);
+    close(in);
+    if (rc != 0) { snprintf(err, errsz, "复制更新包失败"); return -1; }
+    return 0;
+}
+
+static int online_download_asset(const OnlineAsset *a, char *out_path, size_t outn,
+                                 char *err, size_t errsz)
+{
+    char cache[PATH_MAX];
+    const char *e = getenv("ARMDECK_UPDATE_CACHE");
+    if (e && e[0]) snprintf(cache, sizeof(cache), "%s", e);
+    else snprintf(cache, sizeof(cache), "/var/cache/armdeck-update");
+    if (mkdir_p(cache, 0755) != 0) {
+        snprintf(cache, sizeof(cache), "/tmp/armdeck-update-cache");
+        if (mkdir_p(cache, 0755) != 0) {
+            snprintf(err, errsz, "无法创建更新缓存目录");
+            return -1;
+        }
+    }
+    char fname[512];
+    const char *base = strrchr(a->url, '/');
+    base = base ? base + 1 : a->url;
+    size_t fn = 0;
+    for (; *base && fn + 1 < sizeof(fname); base++) {
+        unsigned char c = (unsigned char)*base;
+        if (c == '?' || c == '#') break;
+        if (isalnum(c) || c == '.' || c == '_' || c == '-') fname[fn++] = (char)c;
+    }
+    fname[fn] = 0;
+    if (!fname[0] || !strcmp(fname, ".") || !strcmp(fname, "..") || strstr(fname, "..")) {
+        snprintf(fname, sizeof(fname), "armdeck-offline-%s.tar", a->version);
+    }
+    char dest[PATH_MAX];
+    snprintf(dest, sizeof(dest), "%s/%s", cache, fname);
+
+    if (access(dest, R_OK) == 0) {
+        char got[65] = "";
+        struct stat st;
+        if ((a->size <= 0 || (stat(dest, &st) == 0 && (long long)st.st_size == a->size)) &&
+            sha256_file(dest, got) == 0 && !strcasecmp(got, a->sha)) {
+            snprintf(out_path, outn, "%s", dest);
+            return 0;
+        }
+        unlink(dest);
+    }
+
+    if (a->size > 0) {
+        long long avail = fs_free_bytes(cache);
+        if (avail >= 0 && avail < a->size + 64LL * 1024 * 1024) {
+            char nb[64], ab[64];
+            fmt_mb(nb, sizeof(nb), a->size);
+            fmt_mb(ab, sizeof(ab), avail);
+            snprintf(err, errsz, "缓存目录空间不足（需要 %s，可用 %s）", nb, ab);
+            return -2;
+        }
+    }
+
+    char tmp[PATH_MAX];
+    snprintf(tmp, sizeof(tmp), "%s.part", dest);
+    unlink(tmp);
+    status_set("downloading", a->mode, a->version, 2, "正在下载更新包", NULL,
+               a->url, 0, !strcmp(a->mode, "armdecksys"));
+
+    int rc = 0;
+    if (!strncmp(a->url, "file://", 7)) {
+        rc = copy_file_with_progress(a->url + 7, tmp, a, err, errsz);
+    } else {
+        const char *allow = getenv("ARMDECK_UPDATE_ALLOW_HTTP");
+        int insecure = allow && allow[0] && strcmp(allow, "0");
+        pid_t pid = fork();
+        if (pid < 0) {
+            snprintf(err, errsz, "fork failed");
+            rc = -1;
+        } else if (pid == 0) {
+            const char *argv[32];
+            int k = 0;
+            argv[k++] = "curl";
+            argv[k++] = "-q";
+            argv[k++] = "-fL";
+            argv[k++] = "-sS";
+            argv[k++] = "--connect-timeout";
+            argv[k++] = "10";
+            argv[k++] = "--retry";
+            argv[k++] = "2";
+            argv[k++] = "--retry-delay";
+            argv[k++] = "1";
+            argv[k++] = "--max-time";
+            argv[k++] = "7200";
+            if (!insecure) {
+                argv[k++] = "--proto";
+                argv[k++] = "=https";
+                argv[k++] = "--proto-redir";
+                argv[k++] = "=https";
+            }
+            argv[k++] = "-o";
+            argv[k++] = tmp;
+            argv[k++] = a->url;
+            argv[k] = NULL;
+            execvp("curl", (char *const *)argv);
+            _exit(127);
+        } else {
+            int st = 0;
+            int lastpct = -1;
+            for (;;) {
+                pid_t w = waitpid(pid, &st, WNOHANG);
+                if (w == pid) break;
+                if (w < 0 && errno != EINTR) { rc = -1; break; }
+                struct stat pst;
+                long long cur = (stat(tmp, &pst) == 0) ? (long long)pst.st_size : 0;
+                int pct = (a->size > 0)
+                    ? 2 + (int)(58.0 * (double)cur / (double)a->size)
+                    : 30;
+                if (pct > 60) pct = 60;
+                if (pct != lastpct) {
+                    char d[128];
+                    if (a->size > 0)
+                        snprintf(d, sizeof(d), "%.1f / %.1f MB",
+                                 (double)cur / 1048576.0, (double)a->size / 1048576.0);
+                    else
+                        snprintf(d, sizeof(d), "%.1f MB", (double)cur / 1048576.0);
+                    status_set("downloading", a->mode, a->version, pct, "正在下载更新包",
+                               NULL, a->url, 0, !strcmp(a->mode, "armdecksys"));
+                    lastpct = pct;
+                }
+                struct timespec ts = { 0, 200 * 1000 * 1000 };
+                nanosleep(&ts, NULL);
+            }
+            if (rc == 0 && (!WIFEXITED(st) || WEXITSTATUS(st) != 0)) {
+                if (WIFEXITED(st))
+                    snprintf(err, errsz, "下载更新包失败（curl 退出码 %d）", WEXITSTATUS(st));
+                else
+                    snprintf(err, errsz, "下载更新包失败");
+                rc = -1;
+            }
+        }
+    }
+    if (rc != 0) { unlink(tmp); return -1; }
+    if (rename(tmp, dest) < 0) {
+        unlink(tmp);
+        snprintf(err, errsz, "保存下载文件失败");
+        return -1;
+    }
+    if (a->size > 0) {
+        struct stat st;
+        if (stat(dest, &st) != 0 || (long long)st.st_size != a->size) {
+            unlink(dest);
+            snprintf(err, errsz, "更新包大小校验失败");
+            return -1;
+        }
+    }
+    status_set("verifying", a->mode, a->version, 62, "正在校验更新包", NULL,
+               a->url, 0, !strcmp(a->mode, "armdecksys"));
+    char got[65] = "";
+    if (sha256_file(dest, got) < 0 || strcasecmp(got, a->sha) != 0) {
+        unlink(dest);
+        snprintf(err, errsz, "更新包 SHA256 校验失败");
+        return -1;
+    }
+    snprintf(out_path, outn, "%s", dest);
+    return 0;
+}
+
 
 /* ---------------- tar 读取 ---------------- */
 typedef struct {
@@ -1978,6 +2507,53 @@ static void json_escape_print(const char *s)
     putchar('"');
 }
 
+static int online_check_print(int json, int *found, char *err_out, size_t errsz)
+{
+    OnlineFeed f;
+    char feed_url[2048] = "";
+    if (online_feed_load(&f, feed_url, sizeof(feed_url), err_out, errsz) != 0)
+        return -1;
+    for (int i = 0; i < f.count; i++) {
+        OnlineAsset *a = &f.assets[i];
+        int disabled = !strcmp(a->mode, "image") && !image_update_enabled();
+        if (json) {
+            if (disabled) {
+                printf("{\"path\":");
+                json_escape_print(a->url);
+                printf(",\"valid\":false,\"online\":true,\"mode\":\"image\",\"version\":");
+                json_escape_print(a->version);
+                printf(",\"error\":\"整卡更新暂未开放\",\"disabled\":true,\"url\":");
+                json_escape_print(a->url);
+                printf(",\"feed\":");
+                json_escape_print(feed_url);
+                printf("}\n");
+            } else {
+                printf("{\"path\":");
+                json_escape_print(a->url);
+                printf(",\"valid\":true,\"online\":true,\"mode\":");
+                json_escape_print(a->mode);
+                printf(",\"version\":");
+                json_escape_print(a->version);
+                printf(",\"layout\":%lld,\"has_script\":false,\"script\":\"\",\"requires_usb\":%s,\"url\":",
+                       a->layout, !strcmp(a->mode, "image") ? "true" : "false");
+                json_escape_print(a->url);
+                printf(",\"sha256\":");
+                json_escape_print(a->sha);
+                printf(",\"size\":%lld", a->size);
+                if (a->notes[0]) { printf(",\"notes\":"); json_escape_print(a->notes); }
+                printf("}\n");
+            }
+        } else {
+            printf("%s: [online] mode=%s version=%s layout=%lld%s%s\n",
+                   a->url, a->mode, a->version, a->layout,
+                   disabled ? " [disabled: 整卡更新暂未开放]" : "",
+                   a->notes[0] ? a->notes : "");
+        }
+        if (!disabled) (*found)++;
+    }
+    return 0;
+}
+
 static int cmd_status(int json)
 {
     Ctx c;
@@ -2007,23 +2583,64 @@ static int cmd_status(int json)
             free(buf);
         }
     }
+    /* 在线状态由 /run/armdeck-update/status.json 提供；
+     * 存在 update-request 时优先显示 pending 状态。 */
+    char st_state[32] = "idle", st_mode[32] = "none", st_version[64] = "";
+    char st_msg[256] = "", st_err[256] = "", st_src[PATH_MAX] = "";
+    long long st_prog = 0;
+    int st_reboot = 0, st_rec = 0;
+    if (!req) {
+        char *sb = NULL; size_t sl = 0;
+        if (read_file_alloc(STATUS_JSON, &sb, &sl, 65536) == 0) {
+            jtok st[256]; int snt = jparse(sb, (int)sl, st, 256);
+            if (snt > 0 && st[0].type == JT_OBJECT) {
+                jget_str(sb, st, snt, 0, "state", st_state, sizeof(st_state));
+                jget_str(sb, st, snt, 0, "mode", st_mode, sizeof(st_mode));
+                jget_str(sb, st, snt, 0, "version", st_version, sizeof(st_version));
+                jget_str(sb, st, snt, 0, "message", st_msg, sizeof(st_msg));
+                jget_str(sb, st, snt, 0, "error", st_err, sizeof(st_err));
+                jget_str(sb, st, snt, 0, "source", st_src, sizeof(st_src));
+                jget_int(sb, st, snt, 0, "progress", &st_prog);
+                st_reboot = jget_bool(sb, st, snt, 0, "reboot_required");
+                st_rec = jget_bool(sb, st, snt, 0, "requires_recovery");
+            }
+            free(sb);
+        }
+    }
+    const char *out_state = req ? "update_pending" : st_state;
+    const char *out_mode = req ? mode : st_mode;
+    const char *out_version = req ? version : st_version;
+    const char *out_source = req ? source : st_src;
+    int out_progress = req ? 0 : (int)st_prog;
+    int out_reboot = req ? 1 : st_reboot;
+    int out_rec = req ? 1 : st_rec;
     if (json) {
-        printf("{\"schema\":1,\"state\":%s,\"mode\":", req ? "\"update_pending\"" : "\"idle\"");
-        json_escape_print(req ? mode : "none");
-        printf(",\"version\":"); json_escape_print(version);
+        printf("{\"schema\":1,\"state\":");
+        json_escape_print(out_state);
+        printf(",\"mode\":");
+        json_escape_print(out_mode[0] ? out_mode : "none");
+        printf(",\"version\":");
+        json_escape_print(out_version);
         printf(",\"current_version\":\"\"");
-        printf(",\"slot\":"); json_escape_print(slot);
-        printf(",\"prev_slot\":"); json_escape_print(prev[0] ? prev : "");
+        printf(",\"slot\":");
+        json_escape_print(slot);
+        printf(",\"prev_slot\":");
+        json_escape_print(prev[0] ? prev : "");
         printf(",\"pending\":%s,\"tries\":%s,\"reboot_required\":%s,\"requires_recovery\":%s,",
                !strcmp(pending, "1") ? "true" : "false", tries,
-               !strcmp(pending, "1") ? "true" : "false",
-               req ? "true" : "false");
-        printf("\"progress\":0,\"message\":\"\",\"error\":null,\"source\":");
-        json_escape_print(source);
+               out_reboot ? "true" : "false", out_rec ? "true" : "false");
+        printf("\"progress\":%d,\"message\":", out_progress);
+        json_escape_print(req ? "" : st_msg);
+        printf(",\"error\":");
+        if (!req && st_err[0]) json_escape_print(st_err);
+        else printf("null");
+        printf(",\"source\":");
+        json_escape_print(out_source);
         printf(",\"staged\":%s}\n", req ? "true" : "false");
     } else {
-        printf("slot=%s prev_slot=%s pending=%s tries=%s update_request=%s mode=%s version=%s\n",
-               slot, prev[0] ? prev : "none", pending, tries, req ? "yes" : "no", mode, version);
+        printf("slot=%s prev_slot=%s pending=%s tries=%s update_request=%s mode=%s version=%s state=%s progress=%d\n",
+               slot, prev[0] ? prev : "none", pending, tries, req ? "yes" : "no",
+               out_mode, out_version, out_state, out_progress);
     }
     release_esp(&c);
     return 0;
@@ -2078,39 +2695,62 @@ static int cmd_check(const char *source, int json)
 {
     glob_t g;
     memset(&g, 0, sizeof(g));
-    if (source && strcmp(source, "auto") != 0) {
+    int only_online = source && (!strcmp(source, "online") || !strcmp(source, "remote"));
+    int want_online = only_online || !source || !strcmp(source, "auto");
+    if (source && strcmp(source, "auto") != 0 && !only_online) {
         inspect_print_one(source, json, 1);
         return 0;
     }
-    const char *patterns[] = {
-        "/home/*/armdeckupd/*.tar",
-        "/home/*/armdeckupd/*.tar.zst",
-        "/home/*/armdeckupd/armdeck-update",
-        "/home/*/armdeckupd",
-        "/run/media/*/*/*.tar",
-        "/run/media/*/*/armdeck-update",
-        "/mnt/usb/*.tar",
-        "/mnt/usb/armdeck-update",
-        NULL
-    };
     int found = 0;
-    for (int i = 0; patterns[i]; i++) {
-        if (glob(patterns[i], 0, NULL, &g) != 0) continue;
-        for (size_t k = 0; k < g.gl_pathc; k++) {
-            const char *p = g.gl_pathv[k];
-            struct stat st;
-            if (stat(p, &st) != 0) continue;
-            if (S_ISDIR(st.st_mode)) {
-                char mp[PATH_MAX];
-                snprintf(mp, sizeof(mp), "%s/manifest.json", p);
-                if (access(mp, R_OK) != 0) {
-                    snprintf(mp, sizeof(mp), "%s/armdeck-update/manifest.json", p);
-                    if (access(mp, R_OK) != 0) continue;
+    if (!only_online) {
+        const char *patterns[] = {
+            "/home/*/armdeckupd/*.tar",
+            "/home/*/armdeckupd/*.tar.zst",
+            "/home/*/armdeckupd/armdeck-update",
+            "/home/*/armdeckupd",
+            "/run/media/*/*/*.tar",
+            "/run/media/*/*/armdeck-update",
+            "/mnt/usb/*.tar",
+            "/mnt/usb/armdeck-update",
+            NULL
+        };
+        for (int i = 0; patterns[i]; i++) {
+            if (glob(patterns[i], 0, NULL, &g) != 0) continue;
+            for (size_t k = 0; k < g.gl_pathc; k++) {
+                const char *p = g.gl_pathv[k];
+                struct stat st;
+                if (stat(p, &st) != 0) continue;
+                if (S_ISDIR(st.st_mode)) {
+                    char mp[PATH_MAX];
+                    snprintf(mp, sizeof(mp), "%s/manifest.json", p);
+                    if (access(mp, R_OK) != 0) {
+                        snprintf(mp, sizeof(mp), "%s/armdeck-update/manifest.json", p);
+                        if (access(mp, R_OK) != 0) continue;
+                    }
                 }
+                if (inspect_print_one(p, json, 1) == 0) found++;
             }
-            if (inspect_print_one(p, json, 1) == 0) found++;
+            globfree(&g);
         }
-        globfree(&g);
+    }
+    if (want_online) {
+        int ofound = 0;
+        char oerr[256] = "";
+        if (online_check_print(json, &ofound, oerr, sizeof(oerr)) == 0) {
+            found += ofound;
+        } else {
+            char feed_url[2048] = "";
+            online_feed_url(feed_url, sizeof(feed_url));
+            if (json && (!found || only_online)) {
+                printf("{\"path\":");
+                json_escape_print(feed_url);
+                printf(",\"valid\":false,\"online\":true,\"error\":");
+                json_escape_print(oerr);
+                printf("}\n");
+            } else if (!json) {
+                fprintf(stderr, "online check failed: %s\n", oerr);
+            }
+        }
     }
     if (!found && !json) printf("no update bundle found\n");
     return found ? 0 : 3;
@@ -2151,15 +2791,63 @@ static int write_request_json(Ctx *c, const char *mode, const char *version,
     return 0;
 }
 
-static int cmd_install(const char *input, int json)
+static int cmd_install(const char *input, int json, int online_flag,
+                       const char *want_mode, const char *want_version)
 {
+    char downloaded[PATH_MAX] = "";
+    const char *binput = input;
+    int is_url = input && (!strncmp(input, "https://", 8) ||
+                           !strncmp(input, "http://", 7) ||
+                           !strncmp(input, "file://", 7));
+    if (online_flag || is_url) {
+        OnlineFeed feed;
+        OnlineAsset asset;
+        char ferr[256] = "";
+        char feed_url[2048] = "";
+        if (online_feed_load(&feed, feed_url, sizeof(feed_url), ferr, sizeof(ferr)) != 0) {
+            status_set("error", "none", "", 0, "获取在线更新失败", ferr, feed_url, 0, 1);
+            if (json) {
+                printf("{\"ok\":false,\"error\":");
+                json_escape_print(ferr);
+                printf(",\"code\":9}\n");
+            } else fprintf(stderr, "error: %s\n", ferr);
+            return 9;
+        }
+        if (online_select_asset(&feed, is_url ? input : NULL, want_mode,
+                                want_version, &asset) != 0) {
+            if (json) printf("{\"ok\":false,\"error\":\"未找到匹配的在线更新\",\"code\":3}\n");
+            else fprintf(stderr, "error: no matching online update\n");
+            return 3;
+        }
+        if (!strcmp(asset.mode, "image") && !image_update_enabled()) {
+            if (json) printf("{\"ok\":false,\"error\":\"整卡更新暂未开放\",\"code\":7,\"disabled\":true}\n");
+            else fprintf(stderr, "error: whole-card update is disabled in this build\n");
+            return 7;
+        }
+        int drc = online_download_asset(&asset, downloaded, sizeof(downloaded),
+                                        ferr, sizeof(ferr));
+        if (drc != 0) {
+            status_set("error", asset.mode, asset.version, 0,
+                       "下载或校验更新包失败", ferr, asset.url, 0, 1);
+            if (json) {
+                printf("{\"ok\":false,\"error\":");
+                json_escape_print(ferr);
+                printf(",\"code\":%d}\n", drc == -2 ? 7 : 9);
+            } else fprintf(stderr, "error: %s\n", ferr);
+            return drc == -2 ? 7 : 9;
+        }
+        binput = downloaded;
+    }
     Bundle b; Manifest m; char err[256] = "";
-    if (inspect_bundle(input, &b, &m, err, sizeof(err)) != 0) {
+    if (inspect_bundle(binput, &b, &m, err, sizeof(err)) != 0) {
+        if (downloaded[0]) unlink(downloaded);
+        status_set("error", "none", "", 0, "更新包无效", err, binput, 0, 0);
         if (json) { printf("{\"ok\":false,\"error\":"); json_escape_print(err); printf("}\n"); }
         else fprintf(stderr, "error: %s\n", err);
         return 4;
     }
     if (!strcmp(m.mode, "image") && !image_update_enabled()) {
+        if (downloaded[0]) unlink(downloaded);
         if (json) printf("{\"ok\":false,\"error\":\"整卡更新暂未开放\",\"code\":7,\"disabled\":true}\n");
         else fprintf(stderr, "error: whole-card update is disabled in this build\n");
         return 7;
@@ -2167,6 +2855,7 @@ static int cmd_install(const char *input, int json)
     Ctx c;
     ctx_init(&c);
     if (ensure_esp(&c, 1) < 0) {
+        status_set("error", m.mode, m.version, 0, "挂载 ESP 失败", "mount ESP failed", binput, 0, 0);
         if (json) { printf("{\"ok\":false,\"error\":\"mount ESP failed\",\"code\":9}\n"); }
         else fprintf(stderr, "error: mount ESP failed\n");
         return 9;
@@ -2191,11 +2880,22 @@ static int cmd_install(const char *input, int json)
         char work[PATH_MAX], updir[PATH_MAX];
         snprintf(work, sizeof(work), "%s/work-%ld", RUN_BASE, (long)getpid());
         rm_rf(work);
+        status_set("staging", "esp", m.version, 70, "正在准备启动文件更新", NULL,
+                   binput, 1, 0);
         progress_set("running", "ESP 热更新", "解包更新包", 2, "");
-        if (extract_bundle_to(&b, work, "ESP 热更新") < 0) return 4;
+        if (extract_bundle_to(&b, work, "ESP 热更新") < 0) {
+            status_set("error", "esp", m.version, 0, "解包更新包失败", NULL, binput, 1, 0);
+            release_esp(&c);
+            return 4;
+        }
         if (bundle_dir_after_extract(work, updir, sizeof(updir)) < 0) {
             if (!strcmp(b.kind, "dir")) snprintf(updir, sizeof(updir), "%s", b.dir);
-            else { rm_rf(work); return 4; }
+            else {
+                rm_rf(work);
+                status_set("error", "esp", m.version, 0, "更新包结构错误", NULL, binput, 1, 0);
+                release_esp(&c);
+                return 4;
+            }
         }
         /* 如果目录形态上层是 work/armdeck-update，则 updir 已是它 */
         setenv("ARMDECK_UPDATE_DIR", updir, 1);
@@ -2223,6 +2923,14 @@ static int cmd_install(const char *input, int json)
         }
         rm_rf(work);
         unlink(g_result_file);
+        if (rc == 0)
+            status_set("idle", "esp", m.version, 100,
+                       reboot ? "更新完成，需要重启" : "更新完成", NULL,
+                       binput, reboot, 0);
+        else
+            status_set("error", "esp", m.version, 0, "启动文件更新失败", NULL,
+                       binput, reboot, 0);
+        if (downloaded[0]) unlink(downloaded);
         if (json) {
             printf("{\"ok\":%s,\"mode\":\"esp\",\"version\":", rc == 0 ? "true" : "false");
             json_escape_print(m.version);
@@ -2235,14 +2943,30 @@ static int cmd_install(const char *input, int json)
     }
 
     if (!strcmp(m.mode, "armdecksys")) {
-        if (ensure_data_top(&c, 1) < 0) return 9;
+        if (ensure_data_top(&c, 1) < 0) {
+            status_set("error", "armdecksys", m.version, 0, "挂载 ARMDECK 失败", NULL,
+                       binput, 1, 1);
+            release_esp(&c);
+            return 9;
+        }
         char stage[PATH_MAX], updir[PATH_MAX];
         snprintf(stage, sizeof(stage), "%s/armdeck-update/stage/%s-%ld", c.data_top, m.version[0] ? m.version : "update", (long)time(NULL));
         mkdir_p(stage, 0755);
+        status_set("staging", "armdecksys", m.version, 70, "解包更新包到 ARMDECK", NULL,
+                   binput, 1, 1);
         progress_set("running", "准备系统更新", "解包更新包到 ARMDECK", 2, "");
-        if (extract_bundle_to(&b, stage, "准备系统更新") < 0) { release_data(&c); release_esp(&c); return 4; }
-        if (bundle_dir_after_extract(stage, updir, sizeof(updir)) < 0) { release_data(&c); release_esp(&c); return 4; }
-        if (!m.has_system) return 4;
+        if (extract_bundle_to(&b, stage, "准备系统更新") < 0) {
+            status_set("error", "armdecksys", m.version, 0, "解包更新包失败", NULL, binput, 1, 1);
+            release_data(&c); release_esp(&c); return 4;
+        }
+        if (bundle_dir_after_extract(stage, updir, sizeof(updir)) < 0) {
+            status_set("error", "armdecksys", m.version, 0, "更新包结构错误", NULL, binput, 1, 1);
+            release_data(&c); release_esp(&c); return 4;
+        }
+        if (!m.has_system) {
+            status_set("error", "armdecksys", m.version, 0, "manifest 缺少 system 组件", NULL, binput, 1, 1);
+            release_data(&c); release_esp(&c); return 4;
+        }
         char slot[8] = "A";
         state_read(&c, "slot", slot, sizeof(slot));
         char target[8];
@@ -2253,6 +2977,9 @@ static int cmd_install(const char *input, int json)
             while (*rel == '/') rel++;
         } else rel = updir;
         write_request_json(&c, "armdecksys", m.version, target, rel, msha, "", "", 0, 0);
+        status_set("staged", "armdecksys", m.version, 100,
+                   "已暂存，重启进入 Recovery 更新", NULL, binput, 1, 1);
+        if (downloaded[0]) unlink(downloaded);
         if (json) {
             printf("{\"ok\":true,\"mode\":\"armdecksys\",\"version\":");
             json_escape_print(m.version);
@@ -2267,6 +2994,7 @@ static int cmd_install(const char *input, int json)
 
     if (!strcmp(m.mode, "image")) {
         if (!image_update_enabled()) {
+            if (downloaded[0]) unlink(downloaded);
             if (json) printf("{\"ok\":false,\"error\":\"整卡更新暂未开放\",\"code\":7,\"disabled\":true}\n");
             else fprintf(stderr, "error: whole-card update is disabled in this build\n");
             release_esp(&c);
@@ -2314,6 +3042,7 @@ static int cmd_commit(int json)
         rm_rf(stage);
         release_data(&c);
     }
+    status_clear();
     release_esp(&c);
     if (json) printf("{\"ok\":true}\n");
     else printf("committed\n");
@@ -2330,6 +3059,7 @@ static int cmd_cancel(int json)
     unlink(req);
     snprintf(bak, sizeof(bak), "%s.bak", req);
     unlink(bak);
+    status_clear();
     release_esp(&c);
     if (json) printf("{\"ok\":true}\n");
     else printf("cancelled\n");
@@ -2515,9 +3245,9 @@ static void usage(void)
 {
     fprintf(stderr,
             "usage: armdeck-update status [--json]\n"
-            "       armdeck-update check [--source PATH|auto] [--json]\n"
+            "       armdeck-update check [--source PATH|auto|online] [--json]\n"
             "       armdeck-update inspect PATH [--json]\n"
-            "       armdeck-update install PATH [--json]\n"
+            "       armdeck-update install PATH|URL [--online] [--mode M] [--version V] [--json]\n"
             "       armdeck-update apply MANIFEST\n"
             "       armdeck-update commit [--json]\n"
             "       armdeck-update cancel [--json]\n"
@@ -2531,18 +3261,30 @@ int main(int argc, char **argv)
     if (argc < 2) { usage(); return 2; }
     const char *cmd = argv[1];
     int json = 0;
+    int online = 0;
     const char *arg = NULL;
+    const char *want_mode = NULL;
+    const char *want_version = NULL;
     for (int i = 2; i < argc; i++) {
         if (!strcmp(argv[i], "--json")) json = 1;
+        else if (!strcmp(argv[i], "--online")) online = 1;
         else if (!strcmp(argv[i], "--source") && i + 1 < argc) arg = argv[++i];
+        else if (!strcmp(argv[i], "--mode") && i + 1 < argc) want_mode = argv[++i];
+        else if (!strcmp(argv[i], "--version") && i + 1 < argc) want_version = argv[++i];
         else if (!strcmp(argv[i], "--help")) { usage(); return 0; }
         else if (!arg) arg = argv[i];
     }
     if (!strcmp(cmd, "helper")) return helper_main(argc - 1, argv + 1);
     if (!strcmp(cmd, "status")) return cmd_status(json);
-    if (!strcmp(cmd, "check")) return cmd_check(arg ? arg : "auto", json);
+    if (!strcmp(cmd, "check")) {
+        if (online && !arg) arg = "online";
+        return cmd_check(arg ? arg : "auto", json);
+    }
     if (!strcmp(cmd, "inspect")) return arg ? cmd_inspect(arg, json) : 2;
-    if (!strcmp(cmd, "install")) return arg ? cmd_install(arg, json) : 2;
+    if (!strcmp(cmd, "install")) {
+        if (!arg && !online) { usage(); return 2; }
+        return cmd_install(arg, json, online, want_mode, want_version);
+    }
     if (!strcmp(cmd, "apply")) {
         if (!arg) { usage(); return 2; }
         return apply_manifest(arg, NULL) == 0 ? 0 : 9;
