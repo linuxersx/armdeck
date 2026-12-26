@@ -1,0 +1,13 @@
+#!/bin/sh
+# Reboot from ArmDeck Linux to Android using the one-shot misc BCB command.
+# 统一入口：等价于 armdeck-reboot-target android。
+self_dir=$(CDPATH= cd -- "$(dirname -- "$0")" 2>/dev/null && pwd) || self_dir=
+for p in "${self_dir:+$self_dir/armdeck-reboot-target}" \
+         /usr/local/bin/armdeck-reboot-target \
+         /bin/armdeck-reboot-target; do
+    if [ -n "$p" ] && [ -x "$p" ]; then
+        exec "$p" android "$@"
+    fi
+done
+echo "armdeck-reboot-android: armdeck-reboot-target not found" >&2
+exit 1

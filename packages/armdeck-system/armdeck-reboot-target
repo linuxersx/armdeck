@@ -4,10 +4,12 @@
 #   adb reboot               -> plain
 #   adb reboot bootloader    -> bootloader
 #   adb reboot recovery      -> recovery
+#   adb reboot android       -> reboot-to-android (write misc BCB command)
 #
 # MTK:  bootloader -> armdeck-reboot-lk (RTC FAST_BOOT -> LK menu/fastboot)
 # QCOM: bootloader/recovery -> raw reboot(2) RESTART2, which the ABL maps to
 #       FASTBOOT_MODE / RECOVERY_MODE.
+# android (both LK and ABL): one-shot misc BCB command "armdeck-boot-android".
 set -u
 
 target="${1:-plain}"
@@ -28,6 +30,54 @@ compat=
 if [ -r /proc/device-tree/compatible ]; then
     compat=$(tr '\000' '\n' < /proc/device-tree/compatible 2>/dev/null)
 fi
+
+# 写入 Android BCB command（misc 起始 32 字节），供 LK/ABL 一次性识别并清理。
+# Write the Android BCB command (first 32 bytes of misc); LK/ABL consume it once.
+ARMDECK_MISC_ANDROID_CMD="armdeck-boot-android"
+write_misc_android() {
+    dev="${ARMDECK_MISC_DEV:-}"
+    if [ -z "$dev" ]; then
+        for p in /dev/disk/by-partlabel/misc /dev/block/by-name/misc \
+                 /dev/block/platform/*/by-name/misc; do
+            if [ -e "$p" ]; then
+                dev="$p"
+                break
+            fi
+        done
+    fi
+    if [ -z "$dev" ] || [ ! -e "$dev" ]; then
+        echo "armdeck-reboot-target: misc partition not found" >&2
+        return 1
+    fi
+    if [ ! -w "$dev" ]; then
+        echo "armdeck-reboot-target: no write permission for $dev (run as root)" >&2
+        return 1
+    fi
+    tmp="$(mktemp "${TMPDIR:-/tmp}/armdeck-misc.XXXXXX" 2>/dev/null || true)"
+    if [ -z "$tmp" ]; then
+        echo "armdeck-reboot-target: cannot create temporary file" >&2
+        return 1
+    fi
+    # 4096 字节对齐读写，兼容 UFS 4K 逻辑块；保留 misc 其余内容，
+    # 只替换 BCB command[32] 字段。
+    if ! dd if="$dev" of="$tmp" bs=4096 count=1 2>/dev/null || \
+       ! dd if=/dev/zero of="$tmp" bs=1 count=32 conv=notrunc 2>/dev/null || \
+       ! printf '%s' "$ARMDECK_MISC_ANDROID_CMD" | \
+         dd of="$tmp" bs=1 seek=0 conv=notrunc 2>/dev/null; then
+        rm -f "$tmp"
+        echo "armdeck-reboot-target: failed to prepare misc command" >&2
+        return 1
+    fi
+    sync
+    if ! dd if="$tmp" of="$dev" bs=4096 count=1 conv=notrunc 2>/dev/null; then
+        rm -f "$tmp"
+        echo "armdeck-reboot-target: failed to write misc command to $dev" >&2
+        return 1
+    fi
+    rm -f "$tmp"
+    sync
+    return 0
+}
 
 case "$target" in
     ''|plain|normal|reboot)
@@ -58,6 +108,15 @@ case "$target" in
                 ;;
         esac
         echo "armdeck-reboot-target: recovery is not supported on this platform" >&2
+        exit 1
+        ;;
+    android|to-android|reboot-android|reboot-to-android)
+        write_misc_android || exit 1
+        if [ -x /usr/bin/systemctl ]; then
+            exec /usr/bin/systemctl reboot
+        fi
+        [ -n "$syscall_bin" ] && exec "$syscall_bin" reboot
+        echo "armdeck-reboot-target: no reboot method available" >&2
         exit 1
         ;;
     *)

@@ -303,6 +303,10 @@ EOF
     #   QCOM -> raw reboot(2) RESTART2 (ABL recognizes FASTBOOT_MODE/RECOVERY_MODE)
     install -Dm755 "$ROOT_DIR/packages/armdeck-system/armdeck-reboot-target" \
       "$RDIR/usr/local/bin/armdeck-reboot-target"
+    if [[ -x "$ROOT_DIR/packages/armdeck-system/armdeck-reboot-android" ]]; then
+      install -Dm755 "$ROOT_DIR/packages/armdeck-system/armdeck-reboot-android" \
+        "$RDIR/usr/local/bin/armdeck-reboot-android"
+    fi
     if [[ -x "$ROOT_DIR/packages/armdeck-system/armdeck-reboot-syscall" ]]; then
       install -Dm755 "$ROOT_DIR/packages/armdeck-system/armdeck-reboot-syscall" \
         "$RDIR/usr/local/bin/armdeck-reboot-syscall"
