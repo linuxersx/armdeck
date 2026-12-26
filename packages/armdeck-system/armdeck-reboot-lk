@@ -1,12 +1,12 @@
 #!/bin/sh
-# 冷启动到 LK（RTC 唤醒）。
-#
-# 为什么不用 `reboot -f`：热重启不会给 PMIC/外设断电，MT6785 上 SD/USB/DSI
-# 会保留 Linux 留下的状态，LK 交棒后 Linux 常常起不来。
-#
-# 内核补丁（drivers/power/supply/mt6359_battery.c）在写 bootloader=1 时：
-#   1. 置 RTC PDN1 的 FAST_BOOT 位（LK 靠它进菜单）
-#   2. 设 5 秒后的 RTC 闹钟
-#   3. kernel_power_off() 真正断电
-# 于是 5 秒后自动冷启动，效果等同"长按电源关机再按电源"。
-echo 1 > /sys/devices/platform/battery/bootloader
+# 兼容入口：等价于 armdeck-reboot-target lk（MTK RTC 冷启动到 LK）。
+self_dir=$(CDPATH= cd -- "$(dirname -- "$0")" 2>/dev/null && pwd) || self_dir=
+for p in "${self_dir:+$self_dir/armdeck-reboot-target}" \
+         /usr/local/bin/armdeck-reboot-target \
+         /bin/armdeck-reboot-target; do
+    if [ -n "$p" ] && [ -x "$p" ]; then
+        exec "$p" lk "$@"
+    fi
+done
+echo "armdeck-reboot-lk: armdeck-reboot-target not found" >&2
+exit 1

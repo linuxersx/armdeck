@@ -5,8 +5,10 @@
 #   adb reboot bootloader    -> bootloader
 #   adb reboot recovery      -> recovery
 #   adb reboot android       -> reboot-to-android (write misc BCB command)
+#   adb reboot lk            -> reboot-to-LK (MTK RTC cold boot into LK menu)
+#   adb reboot abl           -> reboot-to-ABL (QCOM raw RESTART2 bootloader)
 #
-# MTK:  bootloader -> armdeck-reboot-lk (RTC FAST_BOOT -> LK menu/fastboot)
+# MTK:  bootloader -> lk (write battery/bootloader=1 -> RTC cold boot into LK)
 # QCOM: bootloader/recovery -> raw reboot(2) RESTART2, which the ABL maps to
 #       FASTBOOT_MODE / RECOVERY_MODE.
 # android (both LK and ABL): one-shot misc BCB command "armdeck-boot-android".
@@ -79,6 +81,34 @@ write_misc_android() {
     return 0
 }
 
+# MTK 冷启动到 LK（内核 mt6359_battery.c: bootloader_store → 置 RTC
+# FAST_BOOT、5 秒后 RTC 唤醒；不依赖独立 reboot-lk 脚本）。
+reboot_to_lk() {
+    p="/sys/devices/platform/battery/bootloader"
+    if [ ! -e "$p" ]; then
+        echo "armdeck-reboot-target: LK reboot is only supported on MediaTek (missing $p)" >&2
+        return 1
+    fi
+    if [ ! -w "$p" ]; then
+        echo "armdeck-reboot-target: no write permission for $p (run as root)" >&2
+        return 1
+    fi
+    if ! echo 1 > "$p"; then
+        echo "armdeck-reboot-target: failed to trigger LK cold reboot via $p" >&2
+        return 1
+    fi
+    return 0
+}
+
+# QCOM 重启到 ABL 菜单/fastboot：裸 reboot(2) RESTART2 "bootloader"。
+reboot_to_abl() {
+    if [ -z "$syscall_bin" ]; then
+        echo "armdeck-reboot-target: armdeck-reboot-syscall not found" >&2
+        return 1
+    fi
+    exec "$syscall_bin" bootloader
+}
+
 case "$target" in
     ''|plain|normal|reboot)
         # Clean reboot through systemd, same as ROCKNIX.  A raw reboot(2)
@@ -89,15 +119,25 @@ case "$target" in
         fi
         [ -n "$syscall_bin" ] && exec "$syscall_bin" reboot
         ;;
+    lk|to-lk|reboot-lk)
+        reboot_to_lk || exit 1
+        ;;
+    abl|to-abl|reboot-abl)
+        case "$compat" in
+            *qcom,*) reboot_to_abl ;;
+            *)
+                echo "armdeck-reboot-target: ABL reboot is only supported on Qualcomm" >&2
+                exit 1
+                ;;
+        esac
+        ;;
     bootloader|fastboot)
         case "$compat" in
             *mediatek,*)
-                if [ -x /usr/local/bin/armdeck-reboot-lk ]; then
-                    exec /usr/local/bin/armdeck-reboot-lk
-                fi
+                reboot_to_lk || exit 1
                 ;;
             *qcom,*)
-                [ -n "$syscall_bin" ] && exec "$syscall_bin" bootloader
+                reboot_to_abl
                 ;;
         esac
         ;;
