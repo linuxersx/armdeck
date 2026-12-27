@@ -10,7 +10,7 @@ ASSETS ?= $(REPO)/packages/linux/out/unified-assets
 IMG_SIZE ?= 7850000384
 DATA_SIZE ?= 6500000000
 
-.PHONY: all packages packages-extra taiji-packages lk abl kernel modules dtbs initramfs rootfs image unified sdcard clean
+.PHONY: all packages packages-extra taiji-packages ensure-git-packages lk abl kernel modules dtbs initramfs rootfs image unified sdcard clean
 
 all: packages
 
@@ -64,7 +64,11 @@ initramfs: ensure-unified
 taiji-packages:
 	cd $(REPO) && NOVARETRO_DIR="$${NOVARETRO_DIR:-}" bash ./scripts/sync-taiji-packages.sh
 
-rootfs: ensure-unified taiji-packages
+# 本地已有二进制包/二进制则直接用；缺失的从远端 Git 拉源码编译后再进 rootfs。
+ensure-git-packages:
+	cd $(REPO) && bash ./scripts/ensure-git-packages.sh
+
+rootfs: ensure-unified taiji-packages ensure-git-packages
 	docker exec $(CTR_UNIFIED) bash -lc 'ROOT_DIR=/work KERNEL_SRC=/kernel SKIP_ROOTFS_IMG=1 bash /work/distributions/armdeck/build-rootfs.sh'
 
 # 整卡镜像（新两分区布局）：p1 ESP(FAT32, GPT 名 ESP) + p2 btrfs(ARMDECK,
