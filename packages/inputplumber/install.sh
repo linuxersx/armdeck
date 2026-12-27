@@ -16,9 +16,28 @@ SRC="$ROOT_DIR/packages/inputplumber"
 
 install -Dm755 "$SRC/prebuilt/inputplumber" "$RDIR/usr/bin/inputplumber"
 
+# 修复 InputPlumber v0.83.0 早期隐藏规则的悬空 GOTO：它指向的 label 只存在于
+# 单独的 late 规则文件，udev 会报 "has no matching label" 并丢弃整行。
+# 预编译 binary 已打补丁；这里再兜底一次，重新从上游构建后也不会回归。
+# Fix the dangling GOTO in InputPlumber v0.83.0's early hide-event rule
+# template (the label only exists in the separate late rule file). The
+# prebuilt binary is already patched; re-apply idempotently as a safety net.
+if command -v python3 >/dev/null 2>&1; then
+  python3 "$SRC/fix-early-rule.py" "$RDIR/usr/bin/inputplumber" || \
+    warn "could not patch inputplumber early udev rule template"
+else
+  warn "python3 missing; skipping inputplumber early udev rule check"
+fi
+
 # binary 自带的数据（devices/schema/capability_maps/profiles）、dbus、polkit、
 # udev 和 systemd unit。
 cp -a "$SRC/prebuilt/rootfs/." "$RDIR/"
+
+# 当前内核未启用 CONFIG_IIO_HRTIMER_TRIGGER，模块不存在；删除上游模块加载
+# 配置，避免 systemd-modules-load 启动时报 "Failed to find module"。
+# The kernel does not enable CONFIG_IIO_HRTIMER_TRIGGER, so the module does not
+# exist; drop the upstream modules-load entry to avoid a boot-time error.
+rm -f "$RDIR/usr/lib/modules-load.d/inputplumber-hrtimer.conf"
 
 # macOS 的 AppleDouble（._*）如果混进来，dbus-broker 会把它当 XML 解析并
 # 拒绝启动整个系统总线；统一清掉并修正属主。

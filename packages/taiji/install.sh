@@ -23,6 +23,28 @@ tar --zstd -xf "$TAIJI_PKG" -C "$RDIR" \
   die "taiji-bin: portal file missing after install"
 ok "Taiji assets verified (assets + portal)"
 
+# taiji-bin 自带的 99-taiji-input.rules 在背光规则里用了旧式 shell RUN；
+# udev 263 会报 "invalid substitution type" 并整条忽略。背光权限统一由
+# steamos-shims 的 62-armdeck-backlight.rules + armdeck-backlight-acl 处理，
+# 这里重写规则，仅保留输入/framebuffer 的 uaccess 规则。
+# taiji-bin's 99-taiji-input.rules uses a legacy shell RUN for backlight;
+# udev 263 rejects it with "invalid substitution type" and drops the rule.
+# Backlight permissions are handled by 62-armdeck-backlight.rules +
+# armdeck-backlight-acl in steamos-shims, so rewrite the file with only the
+# input/framebuffer uaccess rules.
+install -d -m 0755 "$RDIR/usr/lib/udev/rules.d"
+cat > "$RDIR/usr/lib/udev/rules.d/99-taiji-input.rules" <<'EOF'
+# Let the active seat user read controller/input events without root.
+# The hotkey daemon only listens, it never grabs the device.
+KERNEL=="event*", SUBSYSTEM=="input", TAG+="uaccess"
+
+# Let the seat user read the framebuffer for multitask thumbnails.
+KERNEL=="fb0", SUBSYSTEM=="graphics", TAG+="uaccess"
+
+# Backlight permissions are managed by 62-armdeck-backlight.rules.
+EOF
+chmod 0644 "$RDIR/usr/lib/udev/rules.d/99-taiji-input.rules"
+
 # 新版本太极用自定义合成器会话（taiji-compositor），旧的 taiji-wayland-session 已移除。
 [[ -f "$RDIR/usr/share/wayland-sessions/taiji-compositor.desktop" ]] || \
   die "missing /usr/share/wayland-sessions/taiji-compositor.desktop (taiji-bin package incomplete)"

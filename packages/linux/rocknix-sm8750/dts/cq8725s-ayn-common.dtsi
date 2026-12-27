@@ -233,7 +233,7 @@
 					reg = <1>;
 
 					pmic_glink_ss_in: endpoint {
-						remote-endpoint = <&redriver_ss_out>;
+						remote-endpoint = <&usb_dp_qmpphy_out>;
 					};
 				};
 
@@ -909,36 +909,14 @@
 		sound-name-prefix = "SPK_R";
 	};
 
-	typec_mux_redriver: typec-mux@1c {
-		compatible = "onnn,nb7vpq904m";
-		reg = <0x1c>;
-
-		vcc-supply = <&vreg_l15b_1p8>;
-
-		retimer-switch;
-		orientation-switch;
-
-		ports {
-			#address-cells = <1>;
-			#size-cells = <0>;
-
-			port@0 {
-				reg = <0>;
-
-				redriver_ss_out: endpoint {
-					remote-endpoint = <&pmic_glink_ss_in>;
-				};
-			};
-
-			port@1 {
-				reg = <1>;
-
-				redriver_ss_in: endpoint {
-					remote-endpoint = <&usb_dp_qmpphy_out>;
-				};
-			};
-		};
-	};
+	/*
+	 * Odin3/Portal 的 NB7VPQ904M（i2c5 0x1c）不响应 I2C（NACK），
+	 * typec mux 每次切换都会刷 18 次 geni_i2c/GPI 错误；把 SS 路径
+	 * 直接交给 QMP combo PHY，不再实例化 redriver 节点。
+	 * The NB7VPQ904M redriver at i2c5 0x1c NACKs on Odin3/Portal and
+	 * flooded geni_i2c/GPI errors on every Type-C mux update. Wire the
+	 * SS path directly to the QMP combo PHY instead.
+	 */
 };
 
 &iris {
@@ -1466,7 +1444,7 @@
 };
 
 &usb_dp_qmpphy_out {
-	remote-endpoint = <&redriver_ss_in>;
+	remote-endpoint = <&pmic_glink_ss_in>;
 };
 
 &usb_dwc3_hs {

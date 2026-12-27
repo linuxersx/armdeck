@@ -1,10 +1,30 @@
 #!/bin/sh
-# Odin3 Portal 亮度需要校准，撤销直接写权限，强制 Steam 走 steamos-priv-write。
+# 统一设置背光 sysfs 权限：
+# - 普通机型：brightness/bl_power 归 input 组 0660，供 seat 用户调节和 DPMS；
+# - Odin3 Portal：亮度需要校准，撤销直接写权限，强制 Steam 走 steamos-priv-write，
+#   bl_power 仍保留 input 组 0660 供 DPMS 使用。
+# Unified backlight sysfs permissions:
+# - regular models: brightness/bl_power are root:input 0660 for seat user/DPMS;
+# - Odin3 Portal: brightness is read-only for the user so Steam goes through
+#   steamos-priv-write for calibration; bl_power stays root:input 0660 for DPMS.
 name="$1"
 [ -n "$name" ] || exit 0
+case "$name" in
+    *[!A-Za-z0-9._:-]*) exit 0 ;;
+esac
+dir="/sys/class/backlight/$name"
+[ -d "$dir" ] || exit 0
 compat="$(tr '\0' ' ' < /sys/firmware/devicetree/base/compatible 2>/dev/null || true)"
 case "$compat" in
     *ayn,odin3portal*)
-        chmod 0644 "/sys/class/backlight/$name/brightness" 2>/dev/null || true
+        chmod 0644 "$dir/brightness" 2>/dev/null || true
+        chgrp input "$dir/bl_power" 2>/dev/null || true
+        chmod 0660 "$dir/bl_power" 2>/dev/null || true
+        ;;
+    *)
+        for f in brightness bl_power; do
+            chgrp input "$dir/$f" 2>/dev/null || true
+            chmod 0660 "$dir/$f" 2>/dev/null || true
+        done
         ;;
 esac

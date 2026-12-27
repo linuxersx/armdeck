@@ -1,2 +1,5 @@
-# Odin3 Portal 等需要亮度校准的机型由 helper 处理，避免 Steam 直接写 sysfs。
+# 统一处理背光权限：普通机型 brightness/bl_power 归 input 0660，
+# Odin3 Portal 等需要亮度校准的机型撤销直接写权限，避免 Steam 绕过 helper。
+# Unified backlight permissions: normal models get root:input 0660 for
+# brightness/bl_power; Portal keeps brightness read-only for the user.
 ACTION=="add|change", SUBSYSTEM=="backlight", KERNEL=="*", RUN+="/usr/libexec/armdeck-backlight-acl %k"

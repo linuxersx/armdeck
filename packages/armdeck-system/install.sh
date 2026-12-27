@@ -37,6 +37,13 @@ if [[ -d "$RDIR/usr/lib/systemd/system" ]]; then
   # WORLD/passive, so 5G is not visible in Steam. See the notes in that file for details.
   install -Dm644 "$ROOT_DIR/packages/armdeck-system/99-armdeck-wifi.conf" \
     "$RDIR/etc/NetworkManager/conf.d/99-armdeck-wifi.conf"
+  # root 只读时，/usr/lib/tmpfiles.d 里对 / 和 /usr/lib/utempter/utempter
+  # 的 z 规则必然报 EROFS；用 /etc/tmpfiles.d 同名空配置屏蔽。
+  # On a read-only root, the z rules for / and /usr/lib/utempter/utempter in
+  # /usr/lib/tmpfiles.d always fail with EROFS; mask them via /etc/tmpfiles.d.
+  install -d -m 0755 "$RDIR/etc/tmpfiles.d"
+  ln -sfn /dev/null "$RDIR/etc/tmpfiles.d/root.conf"
+  ln -sfn /dev/null "$RDIR/etc/tmpfiles.d/libutempter.conf"
   # BlueZ 的 HOG/HIDP/RFCOMM/BNEP 依赖：旧镜像只加载 crypto_user，
   # BlueZ HOG/HIDP/RFCOMM/BNEP dependencies: older images only load crypto_user,
   # 配对 BLE HID/经典蓝牙设备会因缺 /dev/uhid 或协议模块失败。

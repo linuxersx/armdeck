@@ -11,7 +11,8 @@ PATCH_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/patches"
 
 for p in "$PATCH_DIR"/0521-armdeck-*.patch "$PATCH_DIR"/0522-armdeck-*.patch \
          "$PATCH_DIR"/0523-armdeck-*.patch "$PATCH_DIR"/0524-armdeck-*.patch \
-         "$PATCH_DIR"/0525-armdeck-*.patch "$PATCH_DIR"/0526-armdeck-*.patch; do
+         "$PATCH_DIR"/0525-armdeck-*.patch "$PATCH_DIR"/0526-armdeck-*.patch \
+         "$PATCH_DIR"/0527-armdeck-*.patch; do
     [ -f "$p" ] || { echo "missing patch: $p" >&2; exit 1; }
     name="$(basename "$p")"
     if patch -p1 -d "$KERNEL" --dry-run --reverse --silent < "$p" >/dev/null 2>&1; then
