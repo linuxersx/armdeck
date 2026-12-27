@@ -1,17 +1,6 @@
 #!/bin/bash
 # armdeck-osp — 强制更新检查钩子（steamos-mandatory-update）。
-#
-# Steam 在 OOBE 里会调用 `<cmd> check`（见 steamui_steamos.txt 的
-#   "Error: failed to run steamos-mandatory-update check"）。它按 PATH 查找可执行文件，
-# 命令缺失即报错。装上本桩后检查有明确结果，OOBE 不会再因这一步报错。
-#
-# 退出码沿用 steamos-update 的 Valve 约定：7 = 无更新可用，0 = 有更新 / apply 成功。
-# 本机没有任何 OTA 后端，一律报「无更新」。
+# 与 steamos-update 共用 armdeck-update 在线更新流程，保持旧行为：
+# 无更新时 check 返回 7，apply 返回 0。
 set -u
-for arg in "$@"; do
-  case "${arg}" in
-    check) exit 7 ;;                           # 无强制更新可用
-    --supports-duplicate-detection) exit 0 ;;  # 能力探测
-  esac
-done
-exit 0   # apply：无事可做，报成功
+exec /usr/bin/steamos-update "$@"

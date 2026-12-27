@@ -1,0 +1,53 @@
+#!/bin/bash
+# armdeck-steam-update — SteamOS 系统更新钩子的特权桥接。
+# 由 /usr/bin/steamos-update / steamos-mandatory-update 通过 pkexec 调用，
+# 把在线检查/安装转给 armdeck-update 后端。
+set -u
+
+BIN=/usr/bin/armdeck-update
+LOG=/var/log/armdeck-steam-update.log
+
+log() {
+    printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >> "$LOG" 2>/dev/null || true
+}
+
+if [ "$(id -u)" != 0 ]; then
+    echo "armdeck-steam-update: must run as root" >&2
+    exit 1
+fi
+if [ ! -x "$BIN" ]; then
+    log "missing $BIN"
+    echo "armdeck-steam-update: missing $BIN" >&2
+    exit 1
+fi
+
+mode="${1:-apply}"
+case "$mode" in
+    --supports-duplicate-detection)
+        exit 0
+        ;;
+    check)
+        out="$("$BIN" check --source online --json 2>&1)"
+        rc=$?
+        log "check rc=$rc out=$out"
+        # Valve 约定：0 = 有可用更新；7 = 无更新/检查失败。
+        if [ "$rc" = "0" ]; then
+            exit 0
+        fi
+        exit 7
+        ;;
+    apply)
+        out="$("$BIN" install --online --json 2>&1)"
+        rc=$?
+        log "apply rc=$rc out=$out"
+        if [ "$rc" = "0" ] || [ "$rc" = "3" ]; then
+            exit 0
+        fi
+        printf '%s\n' "$out" >&2
+        exit "$rc"
+        ;;
+    *)
+        log "unknown mode: $mode"
+        exit 2
+        ;;
+esac

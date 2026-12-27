@@ -19,4 +19,10 @@ polkit.addRule(function(action, subject) {
         action.lookup("program") == "/usr/lib/hwsupport/format-device.sh") {
         return polkit.Result.YES;
     }
+    // SteamOS 系统更新：steamos-update 通过 pkexec 调这个特权桥接，
+    // 再由它调用 /usr/bin/armdeck-update check/install 在线更新后端。
+    if (action.id == "org.freedesktop.policykit.exec" &&
+        action.lookup("program") == "/usr/libexec/armdeck-steam-update") {
+        return polkit.Result.YES;
+    }
 });

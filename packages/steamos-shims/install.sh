@@ -62,6 +62,10 @@ for u in armdeck-oobe-mark.service armdeck-pm-async-off.service \
   fi
 done
 
+# SteamOS 系统更新桥接：steamos-update -> pkexec -> armdeck-update 在线更新。
+install -Dm755 "$SRC/usr/libexec/armdeck-steam-update" \
+  "$RDIR/usr/libexec/armdeck-steam-update"
+
 # Steam 亮度校准 helper（C 编译；Odin3 Portal 等面板需要 gamma/范围映射）
 install -Dm755 "$SRC/steamos-priv-write" "$RDIR/usr/bin/steamos-polkit-helpers/steamos-priv-write"
 install -Dm755 "$SRC/armdeck-backlight-acl" "$RDIR/usr/libexec/armdeck-backlight-acl"
