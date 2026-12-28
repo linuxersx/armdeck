@@ -2,6 +2,8 @@
 /docs/
 **/docs/
 *.md
+!/README.md
+!/README-en.md
 
 # 独立仓库（各自维护、单独发布）
 /LK
