@@ -166,9 +166,16 @@ run_pkg_install wiliwili
 # ---------------------------------------------------------------------------
 # Kernel modules and firmware
 # ---------------------------------------------------------------------------
-KREL="$(cat "$KERNEL_SRC/include/config/kernel.release" 2>/dev/null || true)"
+# 以内核实际 UTS_RELEASE 为准，避免 kernel.release 在脏树下被追加 '+' 导致
+# 模块安装目录（如 7.4.0+）与运行内核（7.4.0）/预编译模块目录不一致。
+# Use the actual kernel UTS_RELEASE; a dirty-tree kernel.release suffix ('+')
+# would otherwise mismatch the running kernel and prebuilt module directory.
+KREL="$(sed -n 's/^#define UTS_RELEASE "\(.*\)"/\1/p' "$KERNEL_SRC/include/generated/utsrelease.h" 2>/dev/null | head -n1 || true)"
 if [[ -z "$KREL" ]]; then
-  KREL="$(make -s -C "$KERNEL_SRC" ARCH=arm64 LLVM=1 kernelrelease)"
+  KREL="$(cat "$KERNEL_SRC/include/config/kernel.release" 2>/dev/null || true)"
+fi
+if [[ -z "$KREL" ]]; then
+  KREL="$(LOCALVERSION= make -s -C "$KERNEL_SRC" ARCH=arm64 LLVM=1 kernelrelease)"
 fi
 export KREL
 PREBUILT_MODULES="${PREBUILT_MODULES:-/out/mtkqcom-modules/usr/lib/modules}"
@@ -181,13 +188,15 @@ if [[ -d "$PREBUILT_MODULES/$KREL" ]]; then
   cp -a "$PREBUILT_MODULES" "$RDIR/usr/lib/modules"
   ok "prebuilt kernel modules copied: $PREBUILT_MODULES/$KREL"
 else
-  make -C "$KERNEL_SRC" ARCH=arm64 LLVM=1 \
+  LOCALVERSION= make -C "$KERNEL_SRC" ARCH=arm64 LLVM=1 \
     INSTALL_MOD_STRIP=1 INSTALL_MOD_PATH="$RDIR/usr" modules_install >/tmp/armdeck-modules-install.log
   ok "kernel modules installed by make: $KREL"
 fi
 if command -v depmod >/dev/null 2>&1; then
   depmod -b "$RDIR/usr" -a "$KREL"
 fi
+[[ -d "$RDIR/usr/lib/modules/$KREL" ]] || \
+  die "kernel modules missing for running kernel $KREL (check KREL/prebuilt modules)"
 ok "kernel modules installed: $KREL"
 
 FW_SRC="/out/armdeck-initramfs-root/lib/firmware"

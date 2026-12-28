@@ -89,37 +89,37 @@ case "$MODE" in
 image)
 	maybe_apply_patches
 	ensure_ctr
-	kexec "make ARCH=arm64 -j$JOBS Image.gz"
+	kexec "LOCALVERSION= make ARCH=arm64 -j$JOBS Image.gz"
 	;;
 dtbs)
 	maybe_apply_patches
 	ensure_ctr
-	kexec "make ARCH=arm64 -j$JOBS dtbs"
+	kexec "LOCALVERSION= make ARCH=arm64 -j$JOBS dtbs"
 	;;
 all)
 	maybe_apply_patches
 	ensure_ctr
-	kexec "make ARCH=arm64 -j$JOBS Image.gz dtbs"
+	kexec "LOCALVERSION= make ARCH=arm64 -j$JOBS Image.gz dtbs"
 	;;
 modules)
 	maybe_apply_patches
 	ensure_ctr
-	kexec "make ARCH=arm64 -j$JOBS modules"
+	kexec "LOCALVERSION= make ARCH=arm64 -j$JOBS modules"
 	# bt_drv_6785 is an out-of-tree MTK module (its Makefile is not wired
 	# into Kbuild), so build it separately against the same tree/output to
 	# keep its vermagic in sync with the kernel.
-	kexec "make ARCH=arm64 M=/kernel/drivers/misc/mediatek/connectivity/bt/mt66xx/wmt BT_PLATFORM=6785 modules"
+	kexec "LOCALVERSION= make ARCH=arm64 M=/kernel/drivers/misc/mediatek/connectivity/bt/mt66xx/wmt BT_PLATFORM=6785 modules"
 	docker exec "$CTR" cp -f /kernel/drivers/misc/mediatek/connectivity/bt/mt66xx/wmt/bt_drv_6785.ko /out/bt_drv_6785.ko
 	;;
 config)
 	maybe_apply_patches
 	ensure_ctr
-	kexec "make ARCH=arm64 olddefconfig"
+	kexec "LOCALVERSION= make ARCH=arm64 olddefconfig"
 	;;
 modules-install)
 	ensure_ctr
 	MP="${MODULES_PATH:-/out/mtkqcom-modules/usr}"
-	kexec "rm -rf '$MP/lib/modules' && make ARCH=arm64 INSTALL_MOD_STRIP=1 modules_install INSTALL_MOD_PATH='$MP' && depmod -b '$MP' \$(make -s ARCH=arm64 kernelrelease)"
+	kexec "rm -rf '$MP/lib/modules' && LOCALVERSION= make ARCH=arm64 INSTALL_MOD_STRIP=1 modules_install INSTALL_MOD_PATH='$MP' && depmod -b '$MP' \$(LOCALVERSION= make -s ARCH=arm64 kernelrelease)"
 	;;
 boot)
 	OUT="${2:-$ROOT/out/boot.img}"
