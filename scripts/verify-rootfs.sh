@@ -247,6 +247,29 @@ require_file usr/bin/armdeck-install-gui
 require_file etc/sudoers.d/20-armdeck-install-gui
 require_file usr/local/bin/armdeck-install
 
+# --- FEX / Box64 x86 backends ----------------------------------------------
+require_file usr/bin/FEX
+require_file usr/share/fex-emu/ThunksDB.json
+require_file usr/share/fex-emu/ArchLinux.sqsh
+require_file usr/libexec/fex-unsquashfs
+require_shared_libs usr/libexec/fex-unsquashfs
+require_file usr/libexec/armdeck-fex-unpack
+require_file etc/systemd/system/armdeck-fex-unpack.service
+require_file etc/systemd/system/multi-user.target.wants/armdeck-fex-unpack.service
+require_file usr/local/bin/box64
+require_file etc/box64.box64rc
+require_file home/$TARGET_USER/.config/fex-emu/Config.json
+require_file etc/environment.d/90-armdeck-fex.conf
+if [ ! -L "$RDIR/usr/share/guestos/fex-mesa" ]; then
+    missing+=("usr/share/guestos/fex-mesa (symlink)")
+fi
+if [ -f "$RDIR/etc/environment.d/90-armdeck-fex.conf" ]; then
+    grep -q 'ThunksDB_GL:1' "$RDIR/etc/environment.d/90-armdeck-fex.conf" || \
+        missing+=("90-armdeck-fex.conf: ThunksDB_GL missing")
+    grep -q 'ThunksDB_Vulkan:1' "$RDIR/etc/environment.d/90-armdeck-fex.conf" || \
+        missing+=("90-armdeck-fex.conf: ThunksDB_Vulkan missing")
+fi
+
 # --- emulators we always ship ----------------------------------------------
 require_file usr/local/bin/cemu
 require_file usr/local/bin/xemu

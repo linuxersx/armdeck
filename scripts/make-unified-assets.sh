@@ -20,6 +20,13 @@ mkdir -p "$A"
 cp -f "$ROOT/packages/linux/$KERNEL_TREE/arch/arm64/boot/Image.gz" "$A/Image.gz"
 cp -f "$OUT/INITRAMFS-qcom" "$A/initramfs.gz"
 
+# initramfs 会在挂载 rootfs 前 modprobe QCOM 音频等模块；如果模块重编后没
+# 重建 initramfs，启动时仍会加载旧模块。这里强制校验一致性。
+MODS="$OUT/mtkqcom-modules/usr/lib/modules"
+if [ -d "$MODS" ]; then
+    python3 "$ROOT/scripts/check-initramfs-sync.py" "$A/initramfs.gz" "$MODS"
+fi
+
 if [ ! -f "$A/dtbs.img" ]; then
     bash "$ROOT/scripts/build-dtbs-img.sh"
 fi

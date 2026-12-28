@@ -7,10 +7,10 @@ CTR_UNIFIED ?= armdeck-unified-builder
 ASSETS ?= $(REPO)/packages/linux/out/unified-assets
 # 两分区整卡镜像：p1 ESP + p2 btrfs(ARMDECK，含 rootfs A/B + @home/@var/@overlayA/B)。
 # 首启由 armdeck-data-init 把 p2 btrfs 扩到卡尾并播种 @home。
-IMG_SIZE ?= 7850000384
+IMG_SIZE ?= 8589934592
 DATA_SIZE ?= 6500000000
 
-.PHONY: all packages packages-extra taiji-packages ensure-git-packages lk abl kernel modules dtbs initramfs rootfs image unified sdcard clean
+.PHONY: all packages packages-extra taiji-packages ensure-git-packages fex-rootfs lk abl kernel modules dtbs initramfs rootfs image unified sdcard clean
 
 all: packages
 
@@ -69,7 +69,12 @@ taiji-packages:
 ensure-git-packages:
 	cd $(REPO) && bash ./scripts/ensure-git-packages.sh
 
-rootfs: ensure-unified taiji-packages ensure-git-packages
+# FEX 的 Arch Linux RootFS 不提交进 git，但必须在下一次 rootfs 构建前准备好。
+# The FEX Arch Linux RootFS is untracked; always ensure it is staged before rootfs.
+fex-rootfs:
+	cd $(REPO)/packages/fex && ./build.sh
+
+rootfs: ensure-unified taiji-packages ensure-git-packages fex-rootfs
 	docker exec $(CTR_UNIFIED) bash -lc 'ROOT_DIR=/work KERNEL_SRC=/kernel SKIP_ROOTFS_IMG=1 bash /work/distributions/armdeck/build-rootfs.sh'
 
 # 整卡镜像（新两分区布局）：p1 ESP(FAT32, GPT 名 ESP) + p2 btrfs(ARMDECK,

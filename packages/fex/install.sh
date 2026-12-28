@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# 安装 FEX 2612.1（armv8.2）、Arch Linux RootFS 默认配置与 FEX binfmt。
-# Install FEX 2612.1 (armv8.2), the Arch Linux RootFS default config and
-# the default FEX binfmt rules for x86_64 / i386.
+# 安装 FEX 2612.1（armv8.2）、Arch Linux RootFS 压缩包、默认配置与 FEX binfmt。
+# Install FEX 2612.1 (armv8.2), the compressed Arch Linux RootFS, default
+# config and the default FEX binfmt rules for x86_64 / i386.
 set -euo pipefail
 : "${RDIR:?RDIR not set}"
 : "${ROOT_DIR:?ROOT_DIR not set}"
@@ -11,9 +11,13 @@ set -euo pipefail
 
 DIR="$ROOT_DIR/packages/fex"
 ASSET="$DIR/fex-2612.1-armv8.2.tar.xz"
-ROOTFS_SRC="$DIR/out/ArchLinux"
+ROOTFS_SQSH="$DIR/out/ArchLinux.sqsh"
 
 [[ -f "$ASSET" ]] || die "missing $ASSET"
+[[ -s "$ROOTFS_SQSH" ]] || {
+  die "FEX RootFS squashfs not staged (missing $ROOTFS_SQSH); run packages/fex/build.sh or make fex-rootfs first"
+}
+
 log "installing FEX 2612.1: $(basename "$ASSET")"
 tar --no-same-owner -xJf "$ASSET" -C "$RDIR"
 chown -R 0:0 "$RDIR/usr/bin"/FEX* "$RDIR/usr/lib/aarch64-linux-gnu/fex-emu" \
@@ -33,20 +37,42 @@ chmod 0644 "$RDIR/etc/binfmt.d/armdeck-x86_64.conf" "$RDIR/etc/binfmt.d/armdeck-
 USER_HOME="$RDIR/home/$TARGET_USER"
 CONF_DIR="$USER_HOME/.config/fex-emu"
 install -d -m 0755 "$CONF_DIR"
-printf '%s\n' '{"Config":{"RootFS":"ArchLinux"},"ThunksDB":{}}' > "$CONF_DIR/Config.json"
+printf '%s\n' '{"Config":{"RootFS":"ArchLinux"},"ThunksDB":{"GL":1,"Vulkan":1}}' > "$CONF_DIR/Config.json"
 chmod 0644 "$CONF_DIR/Config.json"
+chown -R "$KUID:$KGID" "$CONF_DIR"
 
-if [[ -d "$ROOTFS_SRC" ]]; then
-  ROOTFS_DST="$USER_HOME/.local/share/fex-emu/RootFS"
-  install -d -m 0755 "$ROOTFS_DST"
-  rm -rf "$ROOTFS_DST/ArchLinux"
-  log "installing FEX RootFS (Arch Linux): $ROOTFS_SRC"
-  cp -a "$ROOTFS_SRC" "$ROOTFS_DST/ArchLinux"
-  chown -R "$KUID:$KGID" "$USER_HOME/.local" "$CONF_DIR"
-else
-  warn "FEX RootFS not staged in $ROOTFS_SRC; run packages/fex/build.sh first"
-  warn "FEX auto-run/Epic launcher will not work until ArchLinux RootFS is installed"
-  chown -R "$KUID:$KGID" "$CONF_DIR"
-fi
+# RootFS 压缩包放到只读 rootfs，首启（Steam 解包之后）由 service 解压到 home。
+# Stage the compressed RootFS in rootfs; first boot unpacks it after Steam.
+install -d -m 0755 "$RDIR/usr/share/fex-emu"
+install -m 0644 "$ROOTFS_SQSH" "$RDIR/usr/share/fex-emu/ArchLinux.sqsh"
 
-ok "FEX installed (default x86 backend)"
+# Steam 自己下载的 FEX-Emu 兼容工具固定从 /usr/share/guestos/fex-mesa 读取 RootFS。
+# 软链接在构建时预置，目标由首启解压创建；避免在 rootfs 中解压/重复 4.4GB 数据。
+install -d -m 0755 "$RDIR/usr/share/guestos"
+ln -sfn "../../../home/$TARGET_USER/.local/share/fex-emu/RootFS/ArchLinux" \
+  "$RDIR/usr/share/guestos/fex-mesa"
+
+# 首启解压需要 unsquashfs；从构建容器复制（目标 rootfs 已包含其依赖库）。
+UNSQ_SRC=""
+for p in /usr/sbin/unsquashfs /usr/bin/unsquashfs; do
+    if [ -x "$p" ]; then UNSQ_SRC="$p"; break; fi
+done
+[[ -n "$UNSQ_SRC" ]] || die "unsquashfs not found in builder (install squashfs-tools)"
+install -Dm755 "$UNSQ_SRC" "$RDIR/usr/libexec/fex-unsquashfs"
+
+install -Dm755 "$DIR/armdeck-fex-unpack" "$RDIR/usr/libexec/armdeck-fex-unpack"
+install -Dm644 "$DIR/armdeck-fex-unpack.service" \
+  "$RDIR/etc/systemd/system/armdeck-fex-unpack.service"
+install -d -m 0755 "$RDIR/var/lib/armdeck"
+systemctl --root "$RDIR" enable armdeck-fex-unpack.service 2>/dev/null || \
+  warn "could not enable armdeck-fex-unpack.service"
+
+# 开启 FEX GL/Vulkan 库转发（Thunks），让 x86 游戏使用宿主机 ARM64 Mesa/Adreno GPU，
+# 而不是在 FEX 里跑 x86 Mesa llvmpipe 软件渲染。
+install -d -m 0755 "$RDIR/etc/environment.d"
+cat > "$RDIR/etc/environment.d/90-armdeck-fex.conf" <<'EOF'
+STEAM_COMPAT_FEX_CONFIG=ThunksDB_GL:1,ThunksDB_Vulkan:1
+EOF
+chmod 0644 "$RDIR/etc/environment.d/90-armdeck-fex.conf"
+
+ok "FEX installed (default x86 backend, RootFS unpacks on first boot)"

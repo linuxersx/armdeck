@@ -1,0 +1,94 @@
+#!/bin/sh
+# 首启解压预置的 FEX Arch Linux RootFS（在 Steam 客户端解包之后运行）。
+#
+# RootFS 以 squashfs 压缩包形式放在只读 rootfs 里，等数据分区扩容完成并且
+# Steam 客户端解包完成后再解压到 /home/armdeck/.local/share/fex-emu/RootFS/
+# ArchLinux；/usr/share/guestos/fex-mesa 软链接在 rootfs 中预先指向该位置。
+set -eu
+
+BUNDLE=/usr/share/fex-emu/ArchLinux.sqsh
+MARKER=/var/lib/armdeck/fex-rootfs-unpack.done
+UNSQ=/usr/libexec/fex-unsquashfs
+
+[ -f "$BUNDLE" ] || { echo "armdeck-fex-unpack: 没有 RootFS 包，跳过"; exit 0; }
+[ -x "$UNSQ" ] || { echo "armdeck-fex-unpack: 缺少 $UNSQ"; exit 1; }
+
+HOME_DIR="$(getent passwd armdeck | cut -d: -f6)"
+[ -n "$HOME_DIR" ] || HOME_DIR=/home/armdeck
+ROOTFS_PARENT="$HOME_DIR/.local/share/fex-emu/RootFS"
+DEST="$ROOTFS_PARENT/ArchLinux"
+
+# 已解压过（或用户在旧版本里已装好）就不覆盖。
+if [ -f "$DEST/pkglist.x86_64.txt" ] && [ -f "$DEST/usr/lib/libc.so.6" ]; then
+    mkdir -p "$(dirname "$MARKER")"
+    : > "$MARKER"
+    exit 0
+fi
+
+echo "armdeck-fex-unpack: 解压 $(basename "$BUNDLE") -> $DEST"
+mkdir -p "$ROOTFS_PARENT"
+
+# 首启画面提示：与 Steam 首启解包保持相同的旋转检测/绘制方式。
+splash_rotate=0
+if [ -r /run/armdeck-splash-rotate ]; then
+    r=$(cat /run/armdeck-splash-rotate 2>/dev/null || true)
+    case "$r" in
+        0|1|2|3) splash_rotate=$r ;;
+    esac
+else
+    r=$(cat /sys/class/graphics/fbcon/rotate 2>/dev/null || true)
+    case "$r" in
+        1|2|3) splash_rotate=$r ;;
+        *)
+            sz=$(cat /sys/class/graphics/fb0/virtual_size 2>/dev/null || true)
+            w=${sz%,*}
+            h=${sz#*,}
+            if [ -n "$w" ] && [ -n "$h" ] && [ "$h" -gt "$w" ] 2>/dev/null; then
+                splash_rotate=1
+            fi
+            ;;
+    esac
+fi
+
+say() {
+    [ -e /dev/fb0 ] || return 0
+    [ -x /usr/bin/splashdraw ] || return 0
+    SPLASH_DIR=/usr/share/armdeck/splash /usr/bin/splashdraw \
+        --rotate "$splash_rotate" --line "$*" >/dev/null 2>&1 || true
+}
+
+# 不重新初始化 splash/fbcon，也不重画背景：复用 Steam 解包相同的
+# splashdraw --line 在原画面上更新状态行；只有占用大小变化时才重画，
+# 避免无意义地反复刷 framebuffer。
+say "Unpacking FEX RootFS (first boot)..."
+rm -rf "$DEST"
+"$UNSQ" -f -d "$DEST" "$BUNDLE" >/dev/null 2>&1 &
+UNSQ_PID=$!
+LAST_MB=""
+while kill -0 "$UNSQ_PID" 2>/dev/null; do
+    sleep 15
+    MB="$(du -sm "$DEST" 2>/dev/null | cut -f1 || true)"
+    if [ -n "${MB:-}" ] && [ "$MB" != "$LAST_MB" ]; then
+        LAST_MB="$MB"
+        say "Unpacking FEX RootFS... ${MB} MB"
+    fi
+done
+if ! wait "$UNSQ_PID"; then
+    rm -rf "$DEST"
+    say "FEX RootFS unpack failed (see journal)..."
+    exit 1
+fi
+say "FEX RootFS unpacked, setting permissions..."
+
+UID_ARM="$(id -u armdeck 2>/dev/null || echo 1000)"
+GID_ARM="$(id -g armdeck 2>/dev/null || echo 1000)"
+chown -R "$UID_ARM:$GID_ARM" "$HOME_DIR/.local/share/fex-emu" 2>/dev/null || true
+
+say "Syncing FEX RootFS to disk..."
+sync -f "$HOME_DIR" 2>/dev/null || sync
+
+mkdir -p "$(dirname "$MARKER")"
+: > "$MARKER"
+sync -f "$(dirname "$MARKER")" 2>/dev/null || true
+say "FEX RootFS ready"
+echo "armdeck-fex-unpack: 完成"

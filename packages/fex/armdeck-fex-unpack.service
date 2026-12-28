@@ -1,0 +1,16 @@
+[Unit]
+Description=首启解压预置 FEX RootFS 到 /home
+After=armdeck-steam-unpack.service armdeck-data-init.service armdeck-growroot.service local-fs.target
+Wants=armdeck-steam-unpack.service armdeck-data-init.service
+Before=armdeck-picker.service sddm.service graphical.target
+ConditionPathExists=!/var/lib/armdeck/fex-rootfs-unpack.done
+ConditionPathExists=/usr/share/fex-emu/ArchLinux.sqsh
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/armdeck-fex-unpack
+RemainAfterExit=yes
+TimeoutStartSec=30min
+
+[Install]
+WantedBy=multi-user.target

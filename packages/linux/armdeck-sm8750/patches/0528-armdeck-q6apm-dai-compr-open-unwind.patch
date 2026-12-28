@@ -1,0 +1,41 @@
+Subject: [PATCH] ASoC: qcom: q6apm-dai: close the graph when compress open fails (7.4)
+
+Backport of ROCKNIX patch 2375 to the ArmDeck Linux 7.4 tree.
+7.4 has an additional SCM assignment failure path in
+q6apm_dai_compr_open(), so unwind the graph, private data and runtime
+state there as well.
+---
+--- a/sound/soc/qcom/qdsp6/q6apm-dai.c
++++ b/sound/soc/qcom/qdsp6/q6apm-dai.c
+@@ -832,7 +832,7 @@
+ 	size = COMPR_PLAYBACK_MAX_FRAGMENT_SIZE * COMPR_PLAYBACK_MAX_NUM_FRAGMENTS;
+ 	ret = snd_dma_alloc_pages(SNDRV_DMA_TYPE_DEV, dev, size, &prtd->dma_buffer);
+ 	if (ret)
+-		return ret;
++		goto err_close_graph;
+ 
+ 	if (pdata->use_scm_assign && !pdata->has_reserved_mem) {
+ 		ret = q6apm_dai_scm_assign(pdata, prtd->dma_buffer.addr,
+@@ -841,7 +841,7 @@
+ 			dev_err(dev, "SCM assign compr buffer failed: %d\n",
+ 				ret);
+ 			snd_dma_free_pages(&prtd->dma_buffer);
+-			return ret;
++			goto err_close_graph;
+ 		}
+ 	}
+ 
+@@ -855,6 +855,13 @@
+ 
+ 	q6apm_enable_compress_module(dev, prtd->graph, true);
+ 	return 0;
++
++err_close_graph:
++	runtime->private_data = NULL;
++	q6apm_graph_close(prtd->graph);
++	kfree(prtd);
++
++	return ret;
+ }
+ 
+ static int q6apm_dai_compr_free(struct snd_soc_component *component,
