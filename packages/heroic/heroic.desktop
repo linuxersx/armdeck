@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Heroic Games Launcher
+Name[zh_CN]=Heroic 游戏启动器
+Comment=Open-source Epic / GOG / Amazon launcher (ARM64)
+Comment[zh_CN]=开源 Epic / GOG / Amazon 启动器（ARM64 原生）
+Exec=/usr/local/bin/armdeck-heroic %u
+Icon=heroic
+Terminal=false
+Categories=Game;
+StartupWMClass=heroic
+MimeType=x-scheme-handler/heroic;

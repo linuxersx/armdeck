@@ -84,8 +84,11 @@ if [[ -d "$RDIR/usr/lib/systemd/system" ]]; then
   fi
   install -Dm755 "$ROOT_DIR/packages/armdeck-system/armdeck-readonly" \
     "$RDIR/usr/local/bin/armdeck-readonly"
+  install -Dm755 "$ROOT_DIR/packages/armdeck-system/armdeck-x86-backend" \
+    "$RDIR/usr/local/bin/armdeck-x86-backend"
   install -d "$RDIR/usr/bin"
   ln -sf /usr/local/bin/armdeck-readonly "$RDIR/usr/bin/armdeck-readonly"
+  ln -sf /usr/local/bin/armdeck-x86-backend "$RDIR/usr/bin/armdeck-x86-backend"
   # 启动 trace：Steam 解包后、picker/SDDM 之前记录 DRM/fb/deferred probe 状态，
   # Boot trace: after Steam unpacking and before picker/SDDM, record DRM/fb/deferred probe state,
   # 写到持久分区，卡住时拔线也能事后读。

@@ -13,6 +13,7 @@
 - **游戏与模拟器**
   - 预置 Decky Loader 及插件：Decky Clash、CSS Loader、Decky LSFG-VK、Fantastic、SteamGridDB、Wine Cellar、ProtonDB Badges
   - 预置 RetroArch、PPSSPP、ARMSX2、RPCS3、Xemu、Cemu、MinUI
+  - 内置 Heroic Games Launcher（ARM64 原生）与官方 Epic Games Launcher（x86_64 由 FEX 运行）；集成 FEX / Box64，可用 `armdeck-x86-backend` 在 FEX / Box64 / 关闭之间切换
 - **手柄与输入**
   - 内置手柄驱动 `rsinput`：按键、摇杆、扳机、十字键、背键、震动与休眠恢复
   - InputPlumber 统一管理虚拟手柄目标（`deck-uhid` / `switch-pro` 等）与按键布局

@@ -1,0 +1,144 @@
+#!/bin/sh
+# Copyright (c) 2026 ArmDeck
+# armdeck-x86-backend — 切换 x86/x86_64 自动执行后端（FEX / Box64 / 关闭）
+#
+# 用法:
+#   armdeck-x86-backend [status|fex|box64|off]
+#
+# 默认后端为 FEX。选择通过 /etc/binfmt.d/armdeck-x86*.conf 持久化，并立即
+# 重新注册 binfmt_misc；切换前先注销旧的 FEX/Box64 binfmt 条目。
+set -eu
+
+BINFMT_DIR="${ARMDECK_BINFMT_DIR:-/etc/binfmt.d}"
+BINFMT_MNT="${ARMDECK_BINFMT_MNT:-/proc/sys/fs/binfmt_misc}"
+STATE_FILE="${ARMDECK_X86_BACKEND_STATE:-/etc/armdeck/x86-backend}"
+FEX_BIN="${ARMDECK_FEX_BIN:-/usr/bin/FEX}"
+BOX64_BIN="${ARMDECK_BOX64_BIN:-/usr/local/bin/box64}"
+
+FEX_X64_RULE=':FEX-x86_64:M:0:\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x3e\x00:\xff\xff\xff\xff\xff\xfe\xfe\x00\x00\x00\x00\xff\xff\xff\xff\xff\xfe\xff\xff\xff:/usr/bin/FEX:POCF'
+FEX_X86_RULE=':FEX-x86:M:0:\x7fELF\x01\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x03\x00:\xff\xff\xff\xff\xff\xfe\xfe\x00\x00\x00\x00\xff\xff\xff\xff\xff\xfe\xff\xff\xff:/usr/bin/FEX:POCF'
+BOX64_X64_RULE=':box64:M::\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x3e\x00:\xff\xff\xff\xff\xff\xff\xff\x00\x00\x00\x00\xff\xff\xff\xff\xff\xfe\xff\xff\xff:/usr/local/bin/box64:'
+BOX32_X86_RULE=':box32:M::\x7fELF\x01\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x03\x00:\xff\xff\xff\xff\xff\xff\xff\x00\xff\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff\xff:/usr/local/bin/box64:'
+
+usage() {
+    cat <<'EOF'
+用法: armdeck-x86-backend [status|fex|box64|off]
+
+  status   显示当前 binfmt 后端与注册状态（默认）
+  fex      让 x86_64/x86 程序默认由 FEX 自动运行（默认后端）
+  box64    让 x86_64/x86 程序默认由 Box64 自动运行
+  off      注销 x86/x86_64 自动执行（仍可手动调用 FEX / box64）
+EOF
+}
+
+need_root() {
+    [ "$(id -u)" = 0 ] || {
+        echo "armdeck-x86-backend: 需要 root 权限（例如 sudo $0 $1）" >&2
+        exit 1
+    }
+}
+
+unregister_entries() {
+    for _n in FEX-x86_64 FEX-x86 box64 box32; do
+        if [ -e "$BINFMT_MNT/$_n" ]; then
+            printf '%s\n' '-1' > "$BINFMT_MNT/$_n" 2>/dev/null || true
+        fi
+    done
+}
+
+clear_files() {
+    rm -f "$BINFMT_DIR/armdeck-x86_64.conf" "$BINFMT_DIR/armdeck-x86.conf"
+}
+
+write_rule() {
+    # $1 = file suffix, $2 = rule line
+    printf '%s\n' "$2" > "$BINFMT_DIR/armdeck-$1.conf"
+    chmod 0644 "$BINFMT_DIR/armdeck-$1.conf"
+}
+
+reregister() {
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl restart systemd-binfmt.service >/dev/null 2>&1 || true
+    fi
+    # systemd-binfmt 没注册成功时，直接写入 binfmt_misc register 兜底。
+    if [ -e "$BINFMT_MNT/FEX-x86_64" ] || [ -e "$BINFMT_MNT/FEX-x86" ] ||
+       [ -e "$BINFMT_MNT/box64" ] || [ -e "$BINFMT_MNT/box32" ]; then
+        return 0
+    fi
+    for _f in "$BINFMT_DIR"/armdeck-x86_64.conf "$BINFMT_DIR"/armdeck-x86.conf; do
+        [ -f "$_f" ] || continue
+        while IFS= read -r _line || [ -n "$_line" ]; do
+            [ -n "$_line" ] && printf '%s\n' "$_line" > "$BINFMT_MNT/register" 2>/dev/null || true
+        done < "$_f"
+    done
+}
+
+show_status() {
+    _active=off
+    if [ -e "$BINFMT_MNT/FEX-x86_64" ] && grep -qF "$FEX_BIN" "$BINFMT_MNT/FEX-x86_64" 2>/dev/null; then
+        _active=fex
+    elif [ -e "$BINFMT_MNT/box64" ] && grep -qF "$BOX64_BIN" "$BINFMT_MNT/box64" 2>/dev/null; then
+        _active=box64
+    fi
+    echo "backend: $_active"
+    if [ -f "$STATE_FILE" ]; then
+        echo "saved:   $(cat "$STATE_FILE" 2>/dev/null | head -n 1)"
+    fi
+    for _n in FEX-x86_64 FEX-x86 box64 box32; do
+        if [ -e "$BINFMT_MNT/$_n" ]; then
+            _interp="$(grep '^interpreter ' "$BINFMT_MNT/$_n" 2>/dev/null | head -n 1 || true)"
+            [ -n "$_interp" ] || _interp="enabled"
+            printf '  %-12s %s\n' "$_n" "$_interp"
+        fi
+    done
+}
+
+case "${1:-status}" in
+    status)
+        show_status
+        ;;
+    fex)
+        need_root fex
+        [ -x "$FEX_BIN" ] || { echo "armdeck-x86-backend: 未找到 $FEX_BIN" >&2; exit 1; }
+        mkdir -p "$BINFMT_DIR" "$(dirname "$STATE_FILE")"
+        clear_files
+        unregister_entries
+        write_rule x86_64 "$FEX_X64_RULE"
+        write_rule x86 "$FEX_X86_RULE"
+        reregister
+        printf '%s\n' fex > "$STATE_FILE"
+        echo "x86 backend: fex"
+        show_status
+        ;;
+    box64)
+        need_root box64
+        [ -x "$BOX64_BIN" ] || { echo "armdeck-x86-backend: 未找到 $BOX64_BIN" >&2; exit 1; }
+        mkdir -p "$BINFMT_DIR" "$(dirname "$STATE_FILE")"
+        clear_files
+        unregister_entries
+        write_rule x86_64 "$BOX64_X64_RULE"
+        write_rule x86 "$BOX32_X86_RULE"
+        reregister
+        printf '%s\n' box64 > "$STATE_FILE"
+        echo "x86 backend: box64"
+        show_status
+        ;;
+    off|none)
+        need_root off
+        mkdir -p "$BINFMT_DIR" "$(dirname "$STATE_FILE")"
+        clear_files
+        unregister_entries
+        reregister
+        printf '%s\n' off > "$STATE_FILE"
+        echo "x86 backend: off"
+        show_status
+        ;;
+    -h|--help|help)
+        usage
+        ;;
+    *)
+        echo "armdeck-x86-backend: 未知参数: $1" >&2
+        usage >&2
+        exit 2
+        ;;
+esac

@@ -14,24 +14,25 @@ DATA_SIZE ?= 6500000000
 
 all: packages
 
-# 遍历 packages/*/：有 build.sh 就执行（新增/删除包只需增删目录）
+# 构建阶段：按 package.mk 依赖顺序构建 packages/*（默认跳过 PKG_OPTIONAL=yes）
+# Build phase: build packages/* in package.mk dependency order (skip optional)
 packages:
-	@set -e; for d in packages/*/; do \
-		if [ -x "$$d/build.sh" ]; then \
-			echo "==> $${d%/}"; \
-			( cd "$$d" && ./build.sh ); \
-		fi; \
-	done
+	@scripts/pkg-run build --all
 
 # 同 packages，但跳过 linux（内核由 kernel 目标单独构建，避免重复）
+# Same as packages but skip linux (kernel is built by the kernel target)
 packages-extra:
-	@set -e; for d in packages/*/; do \
-		[ "$${d%/}" = "packages/linux" ] && continue; \
-		if [ -x "$$d/build.sh" ]; then \
-			echo "==> $${d%/}"; \
-			( cd "$$d" && ./build.sh ); \
-		fi; \
-	done
+	@scripts/pkg-run build --all --skip linux
+
+# 单独构建/安装一个包（安装需要 RDIR 环境变量，一般由 build-rootfs.sh 调用）
+# Build/install a single package (install needs RDIR; normally invoked by build-rootfs.sh)
+package-build:
+	@test -n "$(PKG)" || { echo "用法: make package-build PKG=<name>" >&2; exit 2; }
+	@scripts/pkg-run build $(PKG)
+
+package-install:
+	@test -n "$(PKG)" || { echo "用法: make package-install PKG=<name>" >&2; exit 2; }
+	@scripts/pkg-run install $(PKG)
 
 lk:
 	cd $(REPO)/LK && ./build.sh out/lk_build.img

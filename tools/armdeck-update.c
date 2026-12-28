@@ -2554,6 +2554,45 @@ static int online_check_print(int json, int *found, char *err_out, size_t errsz)
     return 0;
 }
 
+/* 从 /etc/os-release（或 /usr/lib/os-release）读取系统版本。
+ * ArmDeck build-rootfs 会把版本写入 ARMDECK_VERSION/VERSION_ID；
+ * 回退兼容没有该字段的旧 rootfs。 */
+static void system_current_version(char *out, size_t cap)
+{
+    static const char *paths[] = {"/etc/os-release", "/usr/lib/os-release", NULL};
+    out[0] = 0;
+    for (int i = 0; paths[i]; i++) {
+        char *buf = NULL;
+        size_t len = 0;
+        if (read_file_alloc(paths[i], &buf, &len, 65536) != 0) continue;
+        char *p = buf;
+        while (p && *p) {
+            char *e = strchr(p, '\n');
+            if (e) *e = 0;
+            if (!strncmp(p, "ARMDECK_VERSION=", 16) || !strncmp(p, "VERSION_ID=", 11)) {
+                const char *v = strchr(p, '=');
+                if (v) {
+                    v++;
+                    while (*v == '"' || *v == '\'') v++;
+                    char tmp[128];
+                    snprintf(tmp, sizeof(tmp), "%s", v);
+                    char *q = tmp + strlen(tmp);
+                    while (q > tmp && (q[-1] == '"' || q[-1] == '\'' || q[-1] == '\r' || q[-1] == ' '))
+                        *--q = 0;
+                    if (tmp[0]) {
+                        snprintf(out, cap, "%s", tmp);
+                        free(buf);
+                        return;
+                    }
+                }
+            }
+            if (!e) break;
+            p = e + 1;
+        }
+        free(buf);
+    }
+}
+
 static int cmd_status(int json)
 {
     Ctx c;
@@ -2614,6 +2653,8 @@ static int cmd_status(int json)
     int out_progress = req ? 0 : (int)st_prog;
     int out_reboot = req ? 1 : st_reboot;
     int out_rec = req ? 1 : st_rec;
+    char current_version[64] = "";
+    system_current_version(current_version, sizeof(current_version));
     if (json) {
         printf("{\"schema\":1,\"state\":");
         json_escape_print(out_state);
@@ -2621,7 +2662,8 @@ static int cmd_status(int json)
         json_escape_print(out_mode[0] ? out_mode : "none");
         printf(",\"version\":");
         json_escape_print(out_version);
-        printf(",\"current_version\":\"\"");
+        printf(",\"current_version\":");
+        json_escape_print(current_version);
         printf(",\"slot\":");
         json_escape_print(slot);
         printf(",\"prev_slot\":");

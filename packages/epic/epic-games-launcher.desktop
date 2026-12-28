@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Epic Games Launcher
+Name[zh_CN]=Epic 游戏启动器
+Comment=Official Epic Games Launcher (x86_64 via FEX)
+Comment[zh_CN]=Epic 官方游戏启动器（FEX 运行 x86_64）
+Exec=/usr/local/bin/armdeck-epic %u
+Icon=EpicGamesLauncher
+Terminal=false
+Categories=Game;
+StartupWMClass=EpicGamesLauncher
+MimeType=x-scheme-handler/com.epicgames.launcher;

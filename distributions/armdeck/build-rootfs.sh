@@ -38,6 +38,11 @@ IMG_SIZE_MB="${IMG_SIZE_MB:-9000}"
 TARGET_USER="${TARGET_USER:-armdeck}"
 TARGET_PASS="${TARGET_USER_PASS:-armdeck}"
 TARGET_HOST="${TARGET_HOSTNAME:-armdeck}"
+# 系统版本：优先环境变量，其次仓库根目录 VERSION（与更新包版本保持一致）。
+# System version: env override, then repo-root VERSION (matches update bundles).
+SYSTEM_VERSION="${ARMDECK_VERSION:-$(cat "$ROOT_DIR/VERSION" 2>/dev/null | head -n1 | tr -d '[:space:]')}"
+SYSTEM_VERSION="${SYSTEM_VERSION:-1.0.0}"
+BUILD_TIMESTAMP="${ARMDECK_BUILD_TIMESTAMP:-$(TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M CST' 2>/dev/null || date '+%Y-%m-%d %H:%M')}"
 KEEP_ROOTFS_DIR="${KEEP_ROOTFS_DIR:-1}"
 
 log()  { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
@@ -145,23 +150,14 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# 包安装调度：packages/<name>/install.sh 存在就执行
+# 包元数据由 packages/<name>/package.mk 声明，构建/安装阶段由 scripts/pkg-run
+# 分离执行（类似 LibreELEC/Lakka 的 package.mk + build/install 流程）。
+# Package metadata lives in packages/<name>/package.mk; scripts/pkg-run runs
+# the build and install phases separately (LibreELEC/Lakka style).
 # ---------------------------------------------------------------------------
 export RDIR ROOT_DIR TARGET_USER TARGET_PASS TARGET_HOST KUID KGID KREL CACHE
 export TAIJI_DIR WILIWILI_DIR
 export PACMAN="pacman --config $LOCAL_CONF --root $RDIR --dbpath $RDIR/var/lib/pacman --cachedir $CACHE --noconfirm"
-
-run_pkg_install() {
-    local d="$ROOT_DIR/packages/$1"
-    [[ -d "$d" ]] || die "package dir missing: packages/$1"
-    [[ -f "$d/install.sh" ]] || return 0
-    [[ -x "$d/install.sh" ]] || die "packages/$1/install.sh is not executable"
-    log "install package: $1"
-    bash "$d/install.sh"
-}
-
-run_pkg_install armdeck-usb-mtp
-run_pkg_install wiliwili
 
 # ---------------------------------------------------------------------------
 # Kernel modules and firmware
@@ -208,9 +204,7 @@ else
   die "no device firmware found at $FW_SRC (run make initramfs first)"
 fi
 
-run_pkg_install firmware
 # Snapdragon Sensor Core (IMU): hexagonrpcd + per-device SSC data.
-run_pkg_install armdeck-ssc
 
 # ---------------------------------------------------------------------------
 # Base system
@@ -251,21 +245,6 @@ if grep -q '^seat:' "$RDIR/etc/group"; then
   usermod --root "$RDIR" -aG seat "$TARGET_USER" 2>/dev/null || \
     warn "could not add $TARGET_USER to the seat group"
 fi
-
-# ---------------------------------------------------------------------------
-# Gamepad compatibility layer
-# ---------------------------------------------------------------------------
-run_pkg_install taiji
-run_pkg_install minui
-run_pkg_install armdeck-osk
-# pre-SDDM 会话选择器：必须在 sddm 之前启动，独立于太极包。
-run_pkg_install armdeck-picker
-# 默认控制器：InputPlumber 内置 switch-pro target（057e:2009 uhid + IMU）。
-run_pkg_install inputplumber
-
-# macOS 宿主上拷进来的 AppleDouble（._*）不能进 rootfs：dbus-broker 会把
-# 它当 XML 解析然后拒绝启动系统总线（实测会把整个 D-Bus 打挂）。
-find "$RDIR" -name '._*' -delete 2>/dev/null || true
 
 install -d -m 0755 "$RDIR/etc/sudoers.d"
 cat > "$RDIR/etc/sudoers.d/10-wheel" <<'EOF'
@@ -309,35 +288,71 @@ fi
 
 ln -sf /dev/null "$RDIR/etc/systemd/system/systemd-firstboot.service"
 
-run_pkg_install gamescope
-run_pkg_install steamos-shims
-run_pkg_install panvk-r2-layer
+# ---------------------------------------------------------------------------
+# os-release：保留 Arch Linux ARM 基础信息，写入 ArmDeck 系统版本。
+# 更新后端 armdeck-update status 的 current_version 即读取这里。
+# ---------------------------------------------------------------------------
+write_os_release() {
+  local dst="$RDIR/usr/lib/os-release" tmp
+  install -d -m 0755 "$(dirname "$dst")"
+  tmp="$(mktemp)"
+  if [[ -f "$dst" ]]; then
+    grep -Ev '^(PRETTY_NAME|BUILD_ID|VERSION_ID|VERSION|ARMDECK_VERSION|IMAGE_ID|IMAGE_VERSION)=' "$dst" > "$tmp" || true
+  else
+    cat > "$tmp" <<'EOF'
+NAME="Arch Linux ARM"
+ID=archarm
+ID_LIKE=arch
+ANSI_COLOR="38;2;23;147;209"
+HOME_URL="https://archlinuxarm.org/"
+DOCUMENTATION_URL="https://archlinuxarm.org/wiki"
+SUPPORT_URL="https://archlinuxarm.org/forum"
+BUG_REPORT_URL="https://github.com/linuxersx/armdeck/issues"
+LOGO=archlinux-logo
+EOF
+  fi
+  cat >> "$tmp" <<EOF
+ARMDECK_VERSION="${SYSTEM_VERSION}"
+PRETTY_NAME="ArmDeck ${SYSTEM_VERSION} (${BUILD_TIMESTAMP})"
+IMAGE_ID=armdeck
+IMAGE_VERSION="${SYSTEM_VERSION}"
+VERSION="${SYSTEM_VERSION} (${BUILD_TIMESTAMP})"
+VERSION_ID="${SYSTEM_VERSION}"
+BUILD_ID="${BUILD_TIMESTAMP}"
+EOF
+  chmod 0644 "$tmp"
+  mv -f "$tmp" "$dst"
+  ln -sfn ../usr/lib/os-release "$RDIR/etc/os-release"
+}
+write_os_release
+log "system version written to /usr/lib/os-release: $SYSTEM_VERSION"
+
+# ---------------------------------------------------------------------------
+# 包安装：自动遍历 packages/*/install（顺序/可选由 install.depends / install.skip 控制）
+# Package install: auto-discover packages/*/install.sh (ordering/exclusions via
+# install.depends and install.skip).
+# ---------------------------------------------------------------------------
+"$ROOT_DIR/scripts/pkg-run" install --all
+
+# macOS 宿主上拷进来的 AppleDouble（._*）不能进 rootfs：dbus-broker 会把
+# 它当 XML 解析然后拒绝启动系统总线（实测会把整个 D-Bus 打挂）。
+find "$RDIR" -name '._*' -delete 2>/dev/null || true
+
 # MTK 默认用 Mesa main 版 PanVK（27.0.0-devel + 三个 Bifrost 补丁），
 # 已在 KPA 上验证 vkcube 与真实 Steam 会话无 GPU page fault；
 # packages/panvk27（JimVulkan fork）保留作回退/对比，不再默认安装。
-run_pkg_install panvk-mesa-main
-run_pkg_install steam
 # Steam Deck Decky Loader（插件商店）：内置官方 ARM64 webpack/vite 两份二进制。
-run_pkg_install decky-loader
 # Decky Clash（Mihomo ARM64 离线包，商店版会误下 amd64 内核）。
-run_pkg_install decky-clash
 # 其他内置 Decky 插件：CSS Loader、Decky LSFG-VK 0.15.0（ARM64 归档）、
 # Fantastic / Wine Cellar（ARM64 后端）、SteamGridDB、ProtonDB Badges。
-run_pkg_install decky-plugins
 # Steam Deck 性能叠加需要 mangoapp（Steam 只写 /tmp/mangohud 配置，实际渲染靠它）。
-run_pkg_install mangohud
-run_pkg_install retroarch
-run_pkg_install armdeck-system
+# x86/x86_64 用户态执行后端：FEX 默认自动执行，Box64 作为可切换备选。
+# x86/x86_64 user-mode backends: FEX is the default binfmt handler; Box64 is
+# installed as an optional backend switchable with armdeck-x86-backend.
+# Epic 客户端：Heroic（ARM64 原生）+ 官方 Epic Games Launcher（x86_64 via FEX）。
+# Epic clients: Heroic (native ARM64) + official Epic Games Launcher (x86_64 via FEX).
 # 系统级电源/休眠策略（C daemon，Arch 包）。
-run_pkg_install armdeck-powerd
 # 内置存储安装向导（依赖 armdeck-system 提供的 /usr/local/bin/armdeck-install）。
-run_pkg_install armdeck-install-gui
-run_pkg_install ppsspp
-run_pkg_install armsx2
-run_pkg_install citron
-run_pkg_install rpcs3
-run_pkg_install xemu
-run_pkg_install cemu
 
 # ---------------------------------------------------------------------------
 # Cleanup / manifest / ext4 image

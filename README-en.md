@@ -13,6 +13,7 @@ A Linux distribution for handheld gaming devices, based on Arch Linux ARM and th
 - **Games & Emulators**
   - Preinstalled Decky Loader and plugins: Decky Clash, CSS Loader, Decky LSFG-VK, Fantastic, SteamGridDB, Wine Cellar, ProtonDB Badges
   - Preinstalled RetroArch, PPSSPP, ARMSX2, RPCS3, Xemu, Cemu and MinUI
+  - Built-in Heroic Games Launcher (native ARM64) and the official Epic Games Launcher (x86_64 via FEX); FEX / Box64 are integrated and can be switched with `armdeck-x86-backend`
 - **Gamepad & Input**
   - Built-in gamepad driver `rsinput`: buttons, sticks, triggers, D-pad, back buttons, rumble and resume restore
   - InputPlumber manages virtual gamepad targets (`deck-uhid` / `switch-pro`, etc.) and button layouts
