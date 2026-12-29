@@ -1,0 +1,39 @@
+# MANGMI Air Y Pro — ArmDeck InputPlumber 设备配置
+# 按 DTB model/compatible 匹配；内核 mangmi 驱动按机身丝印（任天堂布局）上报 A/B/X/Y，
+# mangmi_air_y_pro map 保持同码透传，不做二次交换。默认 target deck-uhid。
+# 盲适配，待实机验证。
+# MANGMI Air Y Pro — ArmDeck InputPlumber device config
+# Matches by DTB model/compatible; the kernel mangmi driver reports A/B/X/Y by printed
+# silkscreen (nintendo layout), and mangmi_air_y_pro passes them through same-code.
+# Default target deck-uhid. Blind support, pending on-device verification.
+version: 1
+kind: CompositeDevice
+name: MANGMI Air Y Pro
+options:
+  auto_manage: true
+matches:
+  - udev:
+      sys_path: /sys/firmware/devicetree/base
+      attributes:
+        - name: model
+          value: MANGMI Air Y Pro
+  - udev:
+      sys_path: /sys/firmware/devicetree/base
+      attributes:
+        - name: compatible
+          value: mangmi,air-y-pro
+source_devices:
+  # MANGMI Joypad（丝印透传）/ MANGMI Joypad (silkscreen pass-through)
+  - group: gamepad
+    capability_map_id: mangmi_air_y_pro
+    evdev:
+      name: MANGMI Air Y Pro Joypad
+      phys_path: mangmi-air-y-pro/input0
+      handler: event*
+  # pwm-vibrator 震动源 / pwm-vibrator rumble source
+  - group: gamepad
+    evdev:
+      name: pwm-vibrator
+      handler: event*
+target_devices:
+  - deck-uhid

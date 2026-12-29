@@ -1,0 +1,6 @@
+# Steam 需要 input 组访问 Valve deck-uhid 的 hidraw 节点，
+# 并为 pmi8998 / qcom-hv 触觉马达事件节点设置 uaccess 与 vibra 标记。
+# Steam needs input-group access to Valve deck-uhid hidraw nodes, and tags
+# pmi8998 / qcom-hv haptics event nodes with uaccess and vibra.
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", KERNELS=="0003:28DE:12F0.*", GROUP="input", MODE="0660"
+SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT}=="1", ATTRS{name}=="pmi8998_haptics|qcom-hv-haptics", TAG+="uaccess", ENV{FEEDBACKD_TYPE}="vibra"

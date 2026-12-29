@@ -234,6 +234,40 @@ if [[ -d "$RDIR/usr/lib/systemd/system" ]]; then
   install -Dm644 "$ROOT_DIR/packages/armdeck-system/51-armdeck-audio.conf" \
     "$RDIR/etc/wireplumber/wireplumber.conf.d/51-armdeck-audio.conf"
   rm -f "$RDIR/etc/wireplumber/wireplumber.conf.d/51-armdeck-odin3-audio.conf"
+  # QCOM SM8250+ 新机型盲适配：UCM2、WirePlumber、PipeWire 缓冲、udev/hwdb。
+  # QCOM SM8250+ blind adaptation: UCM2, WirePlumber, PipeWire buffers, udev/hwdb.
+  if [[ -d "$ROOT_DIR/packages/armdeck-system/qcom/ucm2" ]]; then
+    install -d -m 0755 "$RDIR/usr/share/alsa/ucm2"
+    cp -a "$ROOT_DIR/packages/armdeck-system/qcom/ucm2/." "$RDIR/usr/share/alsa/ucm2/"
+  fi
+  if [[ -d "$ROOT_DIR/packages/armdeck-system/qcom/wireplumber" ]]; then
+    install -d -m 0755 "$RDIR/etc/wireplumber/wireplumber.conf.d"
+    for f in "$ROOT_DIR/packages/armdeck-system/qcom/wireplumber"/*.conf; do
+      [[ -f "$f" ]] || continue
+      install -Dm644 "$f" "$RDIR/etc/wireplumber/wireplumber.conf.d/$(basename "$f")"
+    done
+  fi
+  if [[ -d "$ROOT_DIR/packages/armdeck-system/qcom/pipewire" ]]; then
+    install -Dm644 "$ROOT_DIR/packages/armdeck-system/qcom/pipewire/99-armdeck-qcom-buffers.conf" \
+      "$RDIR/etc/pipewire/pipewire.conf.d/99-armdeck-qcom-buffers.conf"
+    install -Dm644 "$ROOT_DIR/packages/armdeck-system/qcom/pipewire/99-armdeck-qcom-buffers.conf" \
+      "$RDIR/etc/pipewire/pipewire-pulse.conf.d/99-armdeck-qcom-buffers.conf"
+  fi
+  if [[ -d "$ROOT_DIR/packages/armdeck-system/qcom/udev" ]]; then
+    install -d -m 0755 "$RDIR/etc/udev/rules.d"
+    for f in "$ROOT_DIR/packages/armdeck-system/qcom/udev"/*.rules; do
+      [[ -f "$f" ]] || continue
+      install -Dm644 "$f" "$RDIR/etc/udev/rules.d/$(basename "$f")"
+    done
+    if [[ -f "$ROOT_DIR/packages/armdeck-system/qcom/udev/hwdb.d/10-armdeck-ayaneo.hwdb" ]]; then
+      install -Dm644 "$ROOT_DIR/packages/armdeck-system/qcom/udev/hwdb.d/10-armdeck-ayaneo.hwdb" \
+        "$RDIR/etc/udev/hwdb.d/10-armdeck-ayaneo.hwdb"
+    fi
+  fi
+  install -Dm755 "$ROOT_DIR/packages/armdeck-system/armdeck-udev-env" \
+    "$RDIR/usr/bin/armdeck-udev-env"
+  install -Dm755 "$ROOT_DIR/packages/armdeck-system/armdeck-device-quirks" \
+    "$RDIR/usr/bin/armdeck-device-quirks"
   # InputPlumber 的 deck-uhid 是标准 Steam Deck 身份，SDL 原生识别，
   # InputPlumber's deck-uhid is the standard Steam Deck identity, natively recognized by SDL,
   # 不再需要 gamepad-xboxd 的自定义映射文件。

@@ -1,3 +1,3 @@
-import { VFC } from 'react';
-declare const EshopIcon: VFC<any>;
+import { FC } from 'react';
+declare const EshopIcon: FC<any>;
 export default EshopIcon;

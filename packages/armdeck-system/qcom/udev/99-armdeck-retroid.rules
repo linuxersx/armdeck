@@ -1,0 +1,8 @@
+# Retroid / AYN Thor Lite 手柄节点权限与 pmi8998 触觉反馈分类规则。
+# Retroid 手柄设为 0666 并标记为摇杆；pmi8998 触觉马达事件节点设置
+# uaccess 与 vibra 标记。
+# Joystick node permissions and pmi8998 haptics classification for
+# Retroid / AYN Thor Lite. The Retroid gamepad is mode 0666 and marked as a
+# joystick; pmi8998 haptics event nodes get uaccess and vibra tags.
+SUBSYSTEM=="input", ATTRS{name}=="Retroid Pocket Gamepad", MODE="0666", ENV{ID_INPUT_JOYSTICK}="1"
+SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT}=="1", ATTRS{name}=="pmi8998_haptics", TAG+="uaccess", ENV{FEEDBACKD_TYPE}="vibra"

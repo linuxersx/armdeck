@@ -158,4 +158,4 @@ fi
 # 侧边栏等 UI 动画全部走 CPU。这里只对 steam 进程设置 WAYLAND_DISPLAY
 # （不能全局 export，否则 gamescope 启动时会误以为自己要连 Wayland），
 # SDL 就会用 Wayland + EGL（panfrost）渲染，CEF 也能走 GPU 合成。
-export CLIENTCMD="${_gl_override:+env $_gl_override }steam -steamdeck -steampal -steamos3 -gamepadui -noshaders -noverifyfiles -nobootstrapupdate -skipinitialbootstrap -norepairfiles"
+export CLIENTCMD="${_gl_override:+env $_gl_override }steam -steamdeck -steampal -steamos3 -gamepadui -noshaders"

@@ -1,5 +1,5 @@
 pkgname=armdeck-powerd
-pkgver=0.1.18
+pkgver=0.1.19
 pkgrel=1
 pkgdesc="ArmDeck 系统级电源与休眠策略"
 arch=('aarch64')

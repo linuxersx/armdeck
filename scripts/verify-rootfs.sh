@@ -260,6 +260,8 @@ require_file usr/local/bin/box64
 require_file etc/box64.box64rc
 require_file home/$TARGET_USER/.config/fex-emu/Config.json
 require_file etc/environment.d/90-armdeck-fex.conf
+require_file usr/share/armdeck/fex/ThunksDB.json
+require_file usr/local/bin/armdeck-steam-session
 if [ ! -L "$RDIR/usr/share/guestos/fex-mesa" ]; then
     missing+=("usr/share/guestos/fex-mesa (symlink)")
 fi
@@ -268,6 +270,22 @@ if [ -f "$RDIR/etc/environment.d/90-armdeck-fex.conf" ]; then
         missing+=("90-armdeck-fex.conf: ThunksDB_GL missing")
     grep -q 'ThunksDB_Vulkan:1' "$RDIR/etc/environment.d/90-armdeck-fex.conf" || \
         missing+=("90-armdeck-fex.conf: ThunksDB_Vulkan missing")
+fi
+if [ -f "$RDIR/usr/share/armdeck/fex/ThunksDB.json" ]; then
+    grep -q '"/usr/lib/libGL.so.1"' "$RDIR/usr/share/armdeck/fex/ThunksDB.json" || \
+        missing+=("armdeck ThunksDB: /usr/lib GL overlay missing")
+    grep -q '"/usr/lib/libvulkan.so.1"' "$RDIR/usr/share/armdeck/fex/ThunksDB.json" || \
+        missing+=("armdeck ThunksDB: /usr/lib Vulkan overlay missing")
+fi
+if [ -f "$RDIR/usr/local/bin/armdeck-steam-session" ]; then
+    grep -q 'FEX_APP_CONFIG' "$RDIR/usr/local/bin/armdeck-steam-session" || \
+        missing+=("armdeck-steam-session: FEX_APP_CONFIG injection missing")
+fi
+if [ -f "$RDIR/etc/sddm.conf.d/99-armdeck-relogin.conf" ]; then
+    grep -q '^Relogin=true$' "$RDIR/etc/sddm.conf.d/99-armdeck-relogin.conf" || \
+        missing+=("99-armdeck-relogin.conf: Relogin=true missing")
+else
+    missing+=("etc/sddm.conf.d/99-armdeck-relogin.conf")
 fi
 
 # --- emulators we always ship ----------------------------------------------

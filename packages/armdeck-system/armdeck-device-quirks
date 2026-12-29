@@ -1,0 +1,93 @@
+#!/bin/bash
+# Copyright (c) 2026 ArmDeck
+# ArmDeck QCOM 掌机用户态 quirk，按 DTB model/compatible 分支处理：
+#   - AYANEO Pocket MCU 手柄模式切换（xbox / default）
+#   - Pocket DS 关闭异步休眠，改用同步 suspend
+#   - SM8550 / QCS8550 抬高 UFS UIC 命令超时
+# ArmDeck QCOM handheld userspace quirks, branched on DTB model/compatible:
+#   - switch AYANEO Pocket MCU gamepad mode (xbox / default)
+#   - use synchronous suspend on Pocket DS
+#   - raise UFS UIC command timeout on SM8550 / QCS8550
+set -u
+
+DT=/sys/firmware/devicetree/base
+MODEL="$({ tr -d '\0' < "$DT/model"; } 2>/dev/null || true)"
+COMPAT="$({ tr '\0' '\n' < "$DT/compatible"; } 2>/dev/null || true)"
+
+log() { echo "armdeck-device-quirks: $*"; }
+
+# AYANEO Pocket MCU 通过 /dev/ttyHS0 串口帧切换手柄模式：
+# xbox 模式伪造 Xbox 360 设备（045e:028e），default 模式优先写 sysfs
+# gamepad_mode，失败后再走串口帧。
+# AYANEO Pocket MCUs switch gamepad mode through serial frames on /dev/ttyHS0:
+# xbox mode presents a fake Xbox 360 device (045e:028e); default mode prefers
+# the sysfs gamepad_mode attribute and falls back to serial frames.
+ayaneo_mcu_mode() {
+	local mode="$1" tty=/dev/ttyHS0
+	local mode_attr
+
+	if [ "$mode" = default ]; then
+		for mode_attr in /sys/bus/serial/devices/*/gamepad_mode; do
+			if [ -e "$mode_attr" ]; then
+				echo default > "$mode_attr" 2>/dev/null && {
+					log "AYANEO MCU switched to default mode"
+					return 0
+				}
+			fi
+		done
+	fi
+
+	[ -e "$tty" ] || { log "$tty not present, skip AYANEO $mode mode"; return 0; }
+	stty -F "$tty" 115200 -clocal -opost -isig -icanon -echo 2>/dev/null || return 0
+	if [ "$mode" = xbox ]; then
+		printf '\xe7\x55\x05\x01\x00\x00\x00\x00\x00\x5b\xed' > "$tty"
+		sleep 0.1
+		printf '\x35\x35\x30\x35\x30\x31\x30\x30\x30\x30\x30\x30\x30\x30\x30\x30' > "$tty"
+		log "AYANEO MCU switched to Xbox 360 mode"
+	else
+		printf '\xe7\x55\x05\x00\x00\x00\x00\x00\x00\x5a\xed' > "$tty"
+		sleep 0.1
+		printf '\x35\x35\x30\x35\x30\x30\x30\x30\x30\x30\x30\x30\x30\x30\x30\x30' > "$tty"
+		log "AYANEO MCU switched to default mode"
+	fi
+	sleep 0.3
+}
+
+# 与 ArmDeck 其他脚本一致，直接按 DTB model/compatible 分支，不引入外部机型表。
+# Like other ArmDeck scripts, branch directly on DTB model/compatible without
+# an external device table.
+case "$MODEL $COMPAT" in
+	*"AYANEO Pocket ACE"*|*"AYANEO Pocket DMG"*|*"AYANEO Pocket EVO"*|*"AYANEO Pocket S 1K"*|*"AYANEO Pocket S 2K"*|\
+	*ayaneo,pocketace*|*ayaneo,pocketdmg*|*ayaneo,pocketevo*|*ayaneo,pocket-s1*|*ayaneo,pocket-s2k*)
+		ayaneo_mcu_mode xbox
+		;;
+	*"AYANEO Pocket DS"*|*"AYANEO Pocket S2"*|*"AYANEO Pocket S Mini"*|*"KONKR Pocket FIT"*|\
+	*ayaneo,pocket-ds*|*ayaneo,pocket-s2,*|*ayaneo,pocket-s-mini*|*konkr,pocket-fit*)
+		ayaneo_mcu_mode default
+		;;
+esac
+
+# Pocket DS：异步休眠会与面板/触摸电源时序竞争，关闭 /sys/power/pm_async。
+# Pocket DS: async suspend races panel/touch power sequencing, so disable
+# /sys/power/pm_async.
+case "$MODEL $COMPAT" in
+	*"AYANEO Pocket DS"*|*ayaneo,pocket-ds*)
+		if [ -w /sys/power/pm_async ]; then
+			echo 0 > /sys/power/pm_async 2>/dev/null && log "disabled pm_async for Pocket DS"
+		fi
+		;;
+esac
+
+# SM8550（含 QCS8550）UFS 在挂起时需要最长 3 秒完成 UIC，
+# 将 uic_cmd_timeout 抬高到 3000ms。
+# SM8550 (including QCS8550) UFS may take up to 3 seconds for UIC across
+# suspend, so raise uic_cmd_timeout to 3000 ms.
+case "$COMPAT" in
+	*qcom,sm8550*|*qcom,qcs8550*)
+		if [ -w /sys/module/ufshcd_core/parameters/uic_cmd_timeout ]; then
+			echo 3000 > /sys/module/ufshcd_core/parameters/uic_cmd_timeout 2>/dev/null || true
+		fi
+		;;
+esac
+
+exit 0

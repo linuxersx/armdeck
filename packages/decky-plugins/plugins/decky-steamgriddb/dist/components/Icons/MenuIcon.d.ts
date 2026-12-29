@@ -1,3 +1,3 @@
-import { VFC } from 'react';
-declare const MenuIcon: VFC<any>;
+import { FC } from 'react';
+declare const MenuIcon: FC<any>;
 export default MenuIcon;

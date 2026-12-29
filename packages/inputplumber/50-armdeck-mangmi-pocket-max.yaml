@@ -1,0 +1,39 @@
+# MANGMI Pocket Max — ArmDeck InputPlumber 设备配置
+# 按 DTB model/compatible 匹配；内核 mangmi 驱动按机身丝印（Xbox 布局）上报 A/B/X/Y，
+# mangmi_pocket_max map 保持同码透传，不做二次交换。默认 target deck-uhid。
+# 盲适配，待实机验证。
+# MANGMI Pocket Max — ArmDeck InputPlumber device config
+# Matches by DTB model/compatible; the kernel mangmi driver reports A/B/X/Y by printed
+# silkscreen (xbox layout), and mangmi_pocket_max passes them through same-code.
+# Default target deck-uhid. Blind support, pending on-device verification.
+version: 1
+kind: CompositeDevice
+name: MANGMI Pocket Max
+options:
+  auto_manage: true
+matches:
+  - udev:
+      sys_path: /sys/firmware/devicetree/base
+      attributes:
+        - name: model
+          value: MANGMI Pocket Max
+  - udev:
+      sys_path: /sys/firmware/devicetree/base
+      attributes:
+        - name: compatible
+          value: mangmi,pocket-max
+source_devices:
+  # MANGMI Joypad（丝印透传）/ MANGMI Joypad (silkscreen pass-through)
+  - group: gamepad
+    capability_map_id: mangmi_pocket_max
+    evdev:
+      name: MANGMI Pocket Max Joypad
+      phys_path: mangmi-pocket-max/input0
+      handler: event*
+  # pwm-vibrator 震动源 / pwm-vibrator rumble source
+  - group: gamepad
+    evdev:
+      name: pwm-vibrator
+      handler: event*
+target_devices:
+  - deck-uhid

@@ -1,0 +1,56 @@
+# AYANEO Pocket EVO GPIO 按键映射（aya-keys）。
+# AYANEO Pocket EVO GPIO key map (aya-keys).
+#
+# Pocket EVO 把 AYA SPACE、=、LC、RC 直接接到 SoC GPIO，走独立 gpio-keys 节点，
+# 而不是手柄 MCU。设备树 aya-keys 使用 F13-F16，不复用 AYANEO 原生键码
+# （KEY_A/KEY_EQUAL/KEY_LEFT/KEY_RIGHTSHIFT），避免 InputPlumber 停止时这些键在
+# 合成器里变成文字输入。
+# The Pocket EVO wires AYA SPACE, =, LC and RC directly to SoC GPIOs on a separate
+# gpio-keys node instead of the controller MCU. The aya-keys DT node uses F13-F16
+# rather than stock AYANEO codes (KEY_A, KEY_EQUAL, KEY_LEFT, KEY_RIGHTSHIFT), so
+# they never type text if they reach a compositor while InputPlumber is stopped.
+# 只有 AYA SPACE 固定为 QuickAccess（Steam Input 无法绑定该动作），其余作为背键可重映射。
+# Only AYA SPACE is hardcoded to QuickAccess (Steam Input cannot bind it); the rest
+# become paddles so they stay remappable per game.
+version: 2
+kind: CapabilityMap
+name: ArmDeck AYANEO Pocket EVO GPIO Keys
+id: ayaneo_pocket_evo_keys
+mapping:
+  - name: AYA SPACE
+    source_events:
+      - evdev:
+          event_type: KEY
+          event_code: KEY_F13
+          value_type: button
+    target_event:
+      gamepad:
+        button: QuickAccess
+  - name: Menu (=)
+    source_events:
+      - evdev:
+          event_type: KEY
+          event_code: KEY_F14
+          value_type: button
+    target_event:
+      gamepad:
+        button: LeftPaddle2
+  - name: LC
+    source_events:
+      - evdev:
+          event_type: KEY
+          event_code: KEY_F15
+          value_type: button
+    target_event:
+      gamepad:
+        button: LeftPaddle1
+  - name: RC
+    source_events:
+      - evdev:
+          event_type: KEY
+          event_code: KEY_F16
+          value_type: button
+    target_event:
+      gamepad:
+        button: RightPaddle1
+filtered_events: []

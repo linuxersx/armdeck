@@ -1,6 +1,7 @@
 import { FC, CSSProperties } from 'react';
+import { IAppOverview } from '@decky/ui';
 export interface LibraryImageProps {
-    app?: AppStoreAppOverview;
+    app?: IAppOverview;
     rgSources?: any;
     appid?: number;
     eAssetType: eAssetType;

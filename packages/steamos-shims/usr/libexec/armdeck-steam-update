@@ -21,11 +21,27 @@ if [ ! -x "$BIN" ]; then
     exit 1
 fi
 
-mode="${1:-apply}"
+mode=apply
+for arg in "$@"; do
+    case "$arg" in
+        check)
+            mode=check
+            ;;
+        apply)
+            mode=apply
+            ;;
+        --supports-duplicate-detection)
+            echo "This script supports the duplicate detection option"
+            exit 0
+            ;;
+        --enable-duplicate-detection|--beta)
+            ;;
+        *)
+            ;;
+    esac
+done
+
 case "$mode" in
-    --supports-duplicate-detection)
-        exit 0
-        ;;
     check)
         out="$("$BIN" check --source online --json 2>&1)"
         rc=$?

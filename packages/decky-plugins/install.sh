@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # 内置 6 个 Decky 插件到用户 homebrew/plugins：
 #   CSS Loader 2.1.3、Decky LSFG-VK 0.15.0、Fantastic 0.5.1、
-#   SteamGridDB 1.8.1、Wine Cellar 0.2.1、ProtonDB Badges 1.3.4。
+#   SteamGridDB 1.9.0、Wine Cellar 0.2.1、ProtonDB Badges 1.3.4。
 # Fantastic / Wine Cellar 上游商店包只带 x86_64 后端，这里换成对应源码
 # 重新编译的 ARM64 后端；Decky LSFG-VK 采用支持 ARM64 的 v0.15.0（内置
 # 官方 lsfg-vk 2.0.0 x86 与 virtudude ARM64 归档）。

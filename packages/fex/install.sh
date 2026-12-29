@@ -69,10 +69,21 @@ systemctl --root "$RDIR" enable armdeck-fex-unpack.service 2>/dev/null || \
 
 # 开启 FEX GL/Vulkan 库转发（Thunks），让 x86 游戏使用宿主机 ARM64 Mesa/Adreno GPU，
 # 而不是在 FEX 里跑 x86 Mesa llvmpipe 软件渲染。
+# 注意：Steam 启动 fex-compat-tool 时会显式传空的 STEAM_COMPAT_FEX_CONFIG，
+# 所以这里的环境变量不能单独作为修复依据；真正的配置由
+# armdeck-steam-session 通过 FEX_APP_CONFIG / FEX_APP_CONFIG_LOCATION 注入。
 install -d -m 0755 "$RDIR/etc/environment.d"
 cat > "$RDIR/etc/environment.d/90-armdeck-fex.conf" <<'EOF'
 STEAM_COMPAT_FEX_CONFIG=ThunksDB_GL:1,ThunksDB_Vulkan:1
 EOF
 chmod 0644 "$RDIR/etc/environment.d/90-armdeck-fex.conf"
+
+# ArmDeck 侧的 FEX ThunksDB：在 FEX 自带 ThunksDB.json 之外补充 /usr/lib/...
+# 覆盖路径。Steam 的 FEX-Emu 兼容工具会更新自身目录，不能直接改它里面的文件；
+# Arch RootFS 是非 multiarch 布局，FEX 生成的 /usr/lib64/... 覆盖路径匹配不上
+# 实际加载的 /usr/lib/libGL.so.1 与 /usr/lib/libvulkan.so.1，会静默回退到 x86
+# Mesa llvmpipe。这里随 rootfs 提供一份静态副本，由 Steam 会话注入。
+install -d -m 0755 "$RDIR/usr/share/armdeck/fex"
+install -m 0644 "$DIR/ThunksDB.json" "$RDIR/usr/share/armdeck/fex/ThunksDB.json"
 
 ok "FEX installed (default x86 backend, RootFS unpacks on first boot)"

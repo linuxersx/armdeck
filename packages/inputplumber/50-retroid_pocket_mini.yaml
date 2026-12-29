@@ -1,0 +1,46 @@
+# Retroid Pocket Mini / Mini V2 — ArmDeck InputPlumber 设备配置
+# 按 DTB model/compatible 匹配；内核 retroid 驱动按机身丝印（任天堂布局）上报 A/B/X/Y，
+# armdeck_retroid map 保持同码透传，不做二次交换。默认 target deck-uhid。
+# 盲适配，待实机验证。
+# Retroid Pocket Mini / Mini V2 — ArmDeck InputPlumber device config
+# Matches by DTB model/compatible; the kernel retroid driver reports A/B/X/Y by printed
+# silkscreen (nintendo layout), and armdeck_retroid passes them through same-code.
+# Default target deck-uhid. Blind support, pending on-device verification.
+version: 1
+kind: CompositeDevice
+name: Retroid Pocket Mini
+options:
+  auto_manage: true
+matches:
+  - udev:
+      sys_path: /sys/firmware/devicetree/base
+      attributes:
+        - name: model
+          value: Retroid Pocket Mini
+  - udev:
+      sys_path: /sys/firmware/devicetree/base
+      attributes:
+        - name: model
+          value: Retroid Pocket Mini V2
+  - udev:
+      sys_path: /sys/firmware/devicetree/base
+      attributes:
+        - name: compatible
+          value: retroidpocket,rpmini
+  - udev:
+      sys_path: /sys/firmware/devicetree/base
+      attributes:
+        - name: compatible
+          value: retroidpocket,rpminiv2
+source_devices:
+  # Retroid Pocket 手柄（丝印透传）/ Retroid Pocket Gamepad (silkscreen pass-through)
+  - group: gamepad
+    capability_map_id: armdeck_retroid
+    evdev:
+      name: Retroid Pocket Gamepad
+      phys_path: retroid-pocket-gamepad/input0
+      vendor_id: "2020"
+      product_id: "3001"
+      handler: event*
+target_devices:
+  - deck-uhid

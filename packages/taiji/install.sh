@@ -96,9 +96,16 @@ cat > "$RDIR/etc/sddm.conf.d/10-armdeck-autologin.conf" <<'EOF'
 [Autologin]
 User=armdeck
 Session=armdeck-steam
-Relogin=false
+Relogin=true
 EOF
 fi
+
+# picker 仍会重写 10-armdeck-autologin.conf（其中 Relogin=false）；
+# 更高优先级的 drop-in 保证会话退出后 SDDM 自动重新登录当前会话。
+cat > "$RDIR/etc/sddm.conf.d/99-armdeck-relogin.conf" <<'EOF'
+[Autologin]
+Relogin=true
+EOF
 
 cat > "$RDIR/etc/systemd/system/sddm.service.d/20-load-drm.conf" <<'EOF'
 [Service]

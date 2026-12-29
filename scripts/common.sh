@@ -7,7 +7,7 @@ DIST="${DIST:-$REPO/distributions/armdeck}"
 ARCH="${ARCH:-aarch64}"
 
 # 构建容器（由 make 或手动 docker run 创建）
-CTR_KERNEL="${CTR_KERNEL:-kernel-builder-mtkqcom}"
+CTR_KERNEL="${CTR_KERNEL:-armdeck-unified-builder}"
 
 # 常用产物路径（容器内路径）
 KERNEL_OUT="${KERNEL_OUT:-/out}"

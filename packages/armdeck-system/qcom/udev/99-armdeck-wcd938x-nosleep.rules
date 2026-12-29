@@ -1,0 +1,6 @@
+# SM8250 WCD938x SoundWire 保持唤醒以支持耳机孔检测，
+# 同时让 Pocket Max 的 audio-codec 常开。
+# Keep SM8250 WCD938x SoundWire awake for jack detection and keep the
+# Pocket Max audio-codec powered on.
+ACTION=="bind", SUBSYSTEM=="platform", KERNEL=="audio-codec", ATTR{power/control}="on"
+ACTION=="bind", SUBSYSTEM=="soundwire", KERNEL=="sdw:*:0217:010d:*", ATTR{power/control}="on"

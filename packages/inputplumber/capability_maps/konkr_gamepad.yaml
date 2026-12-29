@@ -1,0 +1,22 @@
+# KONKR Pocket FIT Elite 主手柄映射（AYANEO MCU SPI 手柄）。
+# KONKR Pocket FIT Elite main gamepad map (AYANEO MCU SPI gamepad).
+#
+# 硬件上前左上键发送 BTN_MODE；设备 Guide 由 KONKR UART 按键负责（konkr_sysbtn.yaml），
+# 因此这里把它改成可绑定的快捷键 F3，其余按键保持透传。
+# The SPI gamepad's front-top-left button is BTN_MODE in hardware; the KONKR UART
+# button is the device's Guide instead (konkr_sysbtn.yaml), so route this one to a
+# bindable hotkey. Everything else passes through untouched.
+version: 2
+kind: CapabilityMap
+name: ArmDeck KONKR Gamepad
+id: konkr_gamepad
+mapping:
+  - name: Front-top-left (KeyF3)
+    source_events:
+      - evdev:
+          event_type: KEY
+          event_code: BTN_MODE
+          value_type: button
+    target_event:
+      keyboard: KeyF3
+filtered_events: []

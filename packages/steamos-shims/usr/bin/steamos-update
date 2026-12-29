@@ -4,23 +4,36 @@
 # Valve 的退出码约定（check / apply 共用）：
 #   0 = 有更新可用 / apply 成功
 #   7 = 无更新可用
+#   8 = 更新已应用，等待重启（duplicate-detection 模式）
 #
-# Steam 实际会调用 /usr/bin/steamos-polkit-helpers/steamos-update；
-# 这里通过 pkexec 调特权 helper 执行 armdeck-update check/install。
+# Steam 实际会用各种参数顺序调用，例如：
+#   steamos-update --supports-duplicate-detection
+#   steamos-update --enable-duplicate-detection check
+#   steamos-update apply
+# 因此必须遍历所有参数识别 check/apply，不能只看 $1。
 set -u
 
 HELPER=/usr/libexec/armdeck-steam-update
 
+mode=apply
 for arg in "$@"; do
     case "$arg" in
-        --supports-duplicate-detection) exit 0 ;;
+        check)
+            mode=check
+            ;;
+        apply)
+            mode=apply
+            ;;
+        --supports-duplicate-detection)
+            echo "This script supports the duplicate detection option"
+            exit 0
+            ;;
+        --enable-duplicate-detection|--beta)
+            ;;
+        *)
+            ;;
     esac
 done
-
-mode=apply
-if [ "${1:-}" = "check" ]; then
-    mode=check
-fi
 
 if [ "$(id -u)" = "0" ]; then
     exec "$HELPER" "$mode"

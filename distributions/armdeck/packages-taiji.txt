@@ -139,6 +139,7 @@ qt6-base
 qt6-multimedia
 qt6-svg
 sdl3
+sdl3_image
 opencv
 ffmpeg
 llvm

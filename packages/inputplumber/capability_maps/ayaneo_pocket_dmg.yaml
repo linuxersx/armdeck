@@ -1,0 +1,87 @@
+# AYANEO Pocket DMG 按键映射。
+# AYANEO Pocket DMG button map.
+#
+# 未列出的按键保持默认含义；左侧菜单键（=）发送 BTN_MODE，用于打开 Steam 菜单。
+# Unlisted buttons keep their default meaning; the left menu button (=) sends BTN_MODE to open the Steam menu.
+# 面键按机身丝印/日文布局交换 A/B 与 X/Y（EAST/SOUTH、NORTH/WEST）。
+# Face buttons swap A/B and X/Y by silkscreen/Japanese layout (EAST/SOUTH, NORTH/WEST).
+# 盲适配，待实机验证。
+# Blind support, pending on-device verification.
+version: 2
+kind: CapabilityMap
+name: ArmDeck AYANEO Pocket DMG
+id: ayaneo_pocket_dmg
+mapping:
+  - name: South Button
+    source_events:
+      - evdev:
+          event_type: KEY
+          event_code: BTN_EAST
+          value_type: button
+    target_event:
+      gamepad:
+        button: South
+  - name: East Button
+    source_events:
+      - evdev:
+          event_type: KEY
+          event_code: BTN_SOUTH
+          value_type: button
+    target_event:
+      gamepad:
+        button: East
+  - name: West Button
+    source_events:
+      - evdev:
+          event_type: KEY
+          event_code: BTN_NORTH
+          value_type: button
+    target_event:
+      gamepad:
+        button: West
+  - name: North Button
+    source_events:
+      - evdev:
+          event_type: KEY
+          event_code: BTN_WEST
+          value_type: button
+    target_event:
+      gamepad:
+        button: North
+  - name: AYANEO
+    source_events:
+      - evdev:
+          event_type: KEY
+          event_code: KEY_F24
+          value_type: button
+    target_event:
+      gamepad:
+        button: Guide
+  - name: Right Menu (=)
+    source_events:
+      - evdev:
+          event_type: KEY
+          event_code: KEY_F23
+          value_type: button
+    target_event:
+      gamepad:
+        button: QuickAccess
+  - name: LC
+    source_events:
+      - evdev:
+          event_type: KEY
+          event_code: KEY_F21
+          value_type: button
+    target_event:
+      gamepad:
+        button: LeftPaddle1
+  - name: RC
+    source_events:
+      - evdev:
+          event_type: KEY
+          event_code: KEY_F22
+          value_type: button
+    target_event:
+      gamepad:
+        button: RightPaddle1
+filtered_events: []

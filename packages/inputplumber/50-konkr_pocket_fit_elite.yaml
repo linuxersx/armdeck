@@ -1,0 +1,40 @@
+# KONKR Pocket FIT Elite — ArmDeck InputPlumber 设备配置
+# 按 DTB model/compatible 匹配；主手柄走 konkr_gamepad，KONKR UART 系统键走 konkr_sysbtn。
+# 默认 target deck-uhid，键盘 target 保留给 F1/F2 快捷键。
+# 盲适配，待实机验证。
+# KONKR Pocket FIT Elite — ArmDeck InputPlumber device config
+# Matches by DTB model/compatible; main pad uses konkr_gamepad and KONKR UART system keys use konkr_sysbtn.
+# Default target deck-uhid; keyboard target is kept for F1/F2 hotkeys.
+# Blind support, pending on-device verification.
+version: 1
+kind: CompositeDevice
+name: KONKR Pocket FIT Elite
+options:
+  auto_manage: true
+matches:
+  - udev:
+      sys_path: /sys/firmware/devicetree/base
+      attributes:
+        - name: model
+          value: KONKR Pocket FIT Elite
+  - udev:
+      sys_path: /sys/firmware/devicetree/base
+      attributes:
+        - name: compatible
+          value: konkr,pocket-fit-elite
+source_devices:
+  # AYANEO MCU SPI 手柄 / AYANEO MCU SPI gamepad
+  - group: gamepad
+    capability_map_id: konkr_gamepad
+    evdev:
+      name: AYANEO MCU Gamepad
+      handler: event*
+  # KONKR UART 系统按键 / KONKR UART system buttons
+  - group: keyboard
+    capability_map_id: konkr_sysbtn
+    evdev:
+      name: KONKR System Buttons
+      handler: event*
+target_devices:
+  - deck-uhid
+  - keyboard

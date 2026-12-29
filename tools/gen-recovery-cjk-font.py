@@ -34,6 +34,9 @@ LEFT_ORIGIN = 3
 def collect_chars():
     chars = {chr(c) for c in range(0x20, 0x7f)}
     texts = [(ROOT / "tools/armdeck-recovery.c").read_text(encoding="utf-8")]
+    run_h = ROOT / "tools/armdeck-recovery-run.h"
+    if run_h.exists():
+        texts.append(run_h.read_text(encoding="utf-8"))
     init = (ROOT / "packages/initramfs/init").read_text(encoding="utf-8")
     marker = "# initramfs Recovery"
     idx = init.find(marker)

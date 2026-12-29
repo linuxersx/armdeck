@@ -1,7 +1,9 @@
-export declare const libraryAssetImageClasses: any;
-export declare const gamepadLibraryClasses: any;
-export declare const homeCarouselClasses: any;
-export declare const appportraitClasses: any;
-export declare const appgridClasses: any;
-export declare const miscInfoClasses: any;
-export declare const keyboardGlyphClasses: any;
+export declare const homeCarouselClasses: {
+    FeaturedSeparator?: string;
+    LabelHeight?: string;
+};
+export declare const appportraitClasses: {
+    AppPortraitBanner?: string;
+    InRecentGames?: string;
+    HoversEnabled?: string;
+};

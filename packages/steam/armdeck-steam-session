@@ -26,6 +26,50 @@ mkdir -p "$STEAM_HOME"
 : > "$STEAM_HOME/.cef-enable-remote-debugging"
 chown "$(id -u):$(id -g)" "$STEAM_HOME/.cef-enable-remote-debugging" 2>/dev/null || true
 
+# FEX-Emu GL/Vulkan thunk 注入。
+# Steam 的 FEX 兼容工具（appid 3127680）是 Steam 自己下载/更新的，直接修改其
+# 目录里的 fex-compat-tool / ThunksDB.json 会被下一次更新覆盖；而且 Steam 启动
+# 兼容工具时会把 STEAM_COMPAT_FEX_CONFIG 覆盖为空。这里改用 FEX 自带的配置层：
+# - FEX_APP_CONFIG 指向 ArmDeck 的应用配置（ThunksDB GL/Vulkan + 路径）；
+# - FEX_APP_CONFIG_LOCATION 指向含 armdeck ThunksDB.json 的目录，补充 /usr/lib
+#   的 GL/Vulkan overlay 路径（Arch RootFS 非 multiarch，FEX 默认生成的
+#   /usr/lib64/... 匹配不到实际加载的 /usr/lib/libGL.so.1、libvulkan.so.1）。
+# 这些变量必须在 gamescope-session-plus@steam.service 里可见，所以同时写入
+# systemd 用户管理器环境。
+ARMDECK_FEX_ROOT="${STEAM_HOME}/steamapps/common/FEX-Emu"
+if [ -f /usr/share/armdeck/fex/ThunksDB.json ]; then
+    # 必须放在 home 下：pressure-vessel 容器会遮蔽 /run/user/<uid> 的部分路径，
+    # 放在 XDG_RUNTIME_DIR 时容器内的 FEX 读不到 AppConfig.json/ThunksDB.json，
+    # 仍会静默退回 RootFS 里的 x86 llvmpipe。
+    ARMDECK_FEX_RUNTIME="${HOME:-/home/$(id -un)}/.local/share/armdeck/fex"
+    mkdir -p "$ARMDECK_FEX_RUNTIME"
+    cp -f /usr/share/armdeck/fex/ThunksDB.json "$ARMDECK_FEX_RUNTIME/ThunksDB.json"
+    cat > "$ARMDECK_FEX_RUNTIME/AppConfig.json" <<EOF
+{
+  "Config": {
+    "RootFS": "/usr/share/guestos/fex-mesa/",
+    "ThunkHostLibs": "${ARMDECK_FEX_ROOT}/usr/lib/aarch64-linux-gnu/fex-emu/HostThunks",
+    "ThunkGuestLibs": "${ARMDECK_FEX_ROOT}/usr/share/fex-emu/GuestThunks",
+    "DiskCache": "1",
+    "X87ReducedPrecision": "1",
+    "ProfileStats": "1"
+  },
+  "ThunksDB": {
+    "GL": 1,
+    "Vulkan": 1
+  }
+}
+EOF
+    export FEX_APP_CONFIG="$ARMDECK_FEX_RUNTIME/AppConfig.json"
+    export FEX_APP_CONFIG_LOCATION="$ARMDECK_FEX_RUNTIME/"
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl --user set-environment \
+            FEX_APP_CONFIG="$FEX_APP_CONFIG" \
+            FEX_APP_CONFIG_LOCATION="$FEX_APP_CONFIG_LOCATION" \
+            >/dev/null 2>&1 || true
+    fi
+fi
+
 # taiji-hotkeyd 只属于 Taiji 会话，Steam 会话里 Home 键交给 Steam/gamescope。
 systemctl --user stop taiji-hotkeyd.service >/dev/null 2>&1 || true
 pkill -f taiji-hotkeyd >/dev/null 2>&1 || true
@@ -125,5 +169,4 @@ fi
 [ "${FORCE_COMPOSITION:-}" = "1" ] && ARGS="$ARGS --force-composition"
 
 exec gamescope $ARGS -e -- \
-    /usr/bin/steam -steamdeck -steampal -steamos3 -gamepadui -noshaders \
-    -noverifyfiles -nobootstrapupdate -skipinitialbootstrap -norepairfiles
+    /usr/bin/steam -steamdeck -steampal -steamos3 -gamepadui -noshaders

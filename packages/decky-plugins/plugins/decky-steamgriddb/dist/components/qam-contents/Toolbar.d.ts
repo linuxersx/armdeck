@@ -1,3 +1,4 @@
+import { Ref } from 'react';
 export interface Toolbar {
     assetType: SGDBAssetType;
     onSizeChange: (size: any) => void;
@@ -6,10 +7,11 @@ export interface Toolbar {
     onLogoPosClick: () => void;
     disabled: boolean;
     noFocusRing?: boolean;
+    ref?: Ref<ToolbarRefType>;
 }
 export type ToolbarRefType = {
     focus: () => void;
     assetSizeStyleAttr: any;
 };
-declare const Toolbar: import("react").ForwardRefExoticComponent<Toolbar & import("react").RefAttributes<ToolbarRefType>>;
+declare const Toolbar: ({ assetType, onSizeChange, onFilterClick, onOfficialAssetsClick, onLogoPosClick, disabled, noFocusRing, ref, }: Toolbar) => JSX.Element | null;
 export default Toolbar;

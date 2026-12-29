@@ -1,0 +1,36 @@
+# AYANEO Pocket DMG — ArmDeck InputPlumber 设备配置
+# 按 DTB model 匹配；MCU 走 Xbox 模式，按键映射见 ayaneo_pocket_dmg。
+# 盲适配，待实机验证。
+# AYANEO Pocket DMG — ArmDeck InputPlumber device config
+# Matches by DTB model; the MCU runs in Xbox mode and uses the ayaneo_pocket_dmg map.
+# Blind support, pending on-device verification.
+version: 1
+kind: CompositeDevice
+name: AYANEO Pocket DMG
+options:
+  auto_manage: true
+matches:
+  - udev:
+      sys_path: /sys/firmware/devicetree/base
+      attributes:
+        - name: model
+          value: AYANEO Pocket DMG
+source_devices:
+  # AYANEO MCU 原始手柄输入 / AYANEO MCU raw gamepad input
+  - group: gamepad
+    unique: false
+    capability_map_id: ayaneo_pocket_dmg
+    evdev:
+      vendor_id: "1c4f"
+      product_id: "0002"
+      handler: event*
+  # Xbox 模式模拟手柄（045e:028e）/ Simulated Xbox 360 pad in Xbox mode (045e:028e)
+  - group: gamepad
+    capability_map_id: ayaneo_pocket_dmg
+    evdev:
+      vendor_id: "045e"
+      product_id: "028e"
+      handler: event*
+target_devices:
+  - deck-uhid
+  - keyboard

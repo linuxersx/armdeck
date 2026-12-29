@@ -1,10 +1,11 @@
 import { FC, ReactNode } from 'react';
+import { IAppOverview } from '@decky/ui';
 export declare const SGDB_API_KEY = "6465636b796c6f616465723432303639";
 export declare const SGDB_API_BASE: string;
 export type SGDBContextType = {
     appId: number | null;
     setAppId: React.Dispatch<React.SetStateAction<number | null>>;
-    appOverview: AppStoreAppOverview;
+    appOverview: IAppOverview;
     searchAssets: (assetType: SGDBAssetType, options: {
         gameId?: number | null;
         filters?: any;

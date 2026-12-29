@@ -65,7 +65,26 @@ for f in \
     qcom/gen80000_sqe.fw \
     qcom/gen80000_gmu.bin \
     qcom/a740_sqe.fw \
-    qcom/gmu_gen70200.bin; do
+    qcom/gmu_gen70200.bin \
+    qcom/a650_sqe.fw \
+    qcom/a650_gmu.bin \
+    qcom/sm8250/a650_zap.mbn \
+    qcom/sm8250/adsp.mbn \
+    qcom/sm8250/cdsp.mbn \
+    qcom/sm8250/slpi.mbn \
+    qcom/sm8250/ayn/thor/aw883xx_acf.bin \
+    qcom/sm8550/ayntec/cdsp.mbn \
+    qcom/sm8550/retroidpocket/rp6/adsp.mbn \
+    qcom/sm8550/retroidpocket/nova/adsp.mbn \
+    qcom/sm8650/gen70900_sqe.fw \
+    qcom/gmu_gen70900.bin \
+    qcom/sm8650/ayaneo/ps2/adsp.mbn \
+    qcom/sm8650/konkr/pf/adsp.mbn \
+    qcom/sm8750/konkr/pfe/adsp.mbn \
+    qcom/vpu/vpu20_p4.mbn \
+    qcom/vpu/vpu33_p4.mbn \
+    qcom/vpu/vpu35_p4.mbn \
+    ath11k/QCA6390/hw2.0/board-2.bin; do
     if [ ! -f "$FW/$f" ]; then
         echo "WARN: missing QCOM firmware: $f" >&2
     fi

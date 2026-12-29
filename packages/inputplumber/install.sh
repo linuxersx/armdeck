@@ -81,6 +81,17 @@ install -Dm644 "$SRC/50-konkr_kpa.yaml" \
 install -Dm644 "$SRC/50-ayaneo_pocketair_mini.yaml" \
   "$RDIR/usr/share/inputplumber/devices/50-ayaneo_pocketair_mini.yaml"
 
+# 新机型本地覆盖/新增配置与 capability map（按丝印适配，盲适配待验证）。
+# New-model local overrides/additions and capability maps (silkscreen-based, blind support pending verification).
+for f in "$SRC"/50-*.yaml; do
+  [[ -f "$f" ]] || continue
+  install -Dm644 "$f" "$RDIR/usr/share/inputplumber/devices/$(basename "$f")"
+done
+for f in "$SRC"/capability_maps/*.yaml; do
+  [[ -f "$f" ]] || continue
+  install -Dm644 "$f" "$RDIR/usr/share/inputplumber/capability_maps/$(basename "$f")"
+done
+
 # 切换虚拟手柄身份（switch-pro / xbox360 / ps5 -> InputPlumber targets）。
 install -Dm755 "$SRC/armdeck-gamepad-profile" \
   "$RDIR/usr/local/bin/armdeck-gamepad-profile"
@@ -101,6 +112,11 @@ cat > "$RDIR/etc/systemd/system/inputplumber.service.d/50-armdeck.conf" <<'EOF'
 [Service]
 # 休眠时保留虚拟手柄，避免 Steam 唤醒后误判手柄断开。
 Environment=SUSPEND_TARGET_DEVICES_ON_SLEEP=0
+EOF
+cat > "$RDIR/etc/systemd/system/inputplumber.service.d/20-armdeck-device-quirks.conf" <<'EOF'
+[Service]
+# 启动 InputPlumber 前完成 AYANEO MCU 模式等设备 quirk。
+ExecStartPre=-/usr/bin/armdeck-device-quirks
 EOF
 
 # 休眠/唤醒 Hook 加超时兜底，InputPlumber 卡住时不要拖住整个 sleep 流程。

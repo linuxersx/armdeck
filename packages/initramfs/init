@@ -2053,6 +2053,65 @@ recovery_update_fail() {
     return 1
 }
 
+# 更新成功后不自动重启：显示“更新完成”页面，等用户按 A/回车（或触摸按钮）
+# 确认后再重启，避免进度条还没看清设备就切走了。
+# After a successful update, do not auto-reboot: show an Update Complete screen
+# and wait for the user to confirm restart (A/Enter or touch button).
+recovery_update_complete_prompt() {
+    local version="$1" slot="$2" kind="${3:-armdecksys}"
+    rm -f /tmp/recovery-choice /tmp/recovery-complete.spec
+    {
+        printf 'LANG|%s\n' "$RECOVERY_LANG"
+        printf 'TITLE|%s\n' "$(recovery_rt '更新完成' 'Update Complete')"
+        printf 'STATUS|%s: %s\n' "$(recovery_rt '更新版本' 'Version')" \
+            "$(recovery_sanitize "${version:-unknown}")"
+        printf 'STATUS|%s: %s\n' "$(recovery_rt '目标槽位' 'Target slot')" \
+            "$(recovery_sanitize "${slot:-$BOOT_SLOT}")"
+        case "$kind" in
+            boot)
+                printf 'STATUS|%s\n' "$(recovery_rt '更新包含 boot/initramfs 组件，必须重启才能生效。' 'Update includes boot/initramfs components; a restart is required.')"
+                printf 'STATUS|%s\n' "$(recovery_rt '请按 A / 回车确认重启；当前不会自动重启。' 'Press A / Enter to confirm restart; auto-reboot is disabled.')"
+                printf 'ITEM|reboot|%s|\n' "$(recovery_rt '立即重启' 'Restart now')"
+                printf 'HINT|%s\n' "$(recovery_rt 'A / 回车  确认重启（必须重启）' 'A / Enter  Confirm restart (required)')"
+                printf 'DEFAULT|reboot\n'
+                ;;
+            image)
+                printf 'STATUS|%s\n' "$(recovery_rt '整卡镜像已写入；需要重启进入新镜像。' 'Full-card image written; a restart is required to boot the new image.')"
+                printf 'STATUS|%s\n' "$(recovery_rt '请选择：立即重启，或返回 Recovery；当前不会自动重启。' 'Choose: restart now, or return to Recovery (no auto-reboot).')"
+                printf 'ITEM|reboot|%s|\n' "$(recovery_rt '立即重启' 'Restart now')"
+                printf 'ITEM|stay_recovery|%s|\n' "$(recovery_rt '返回 Recovery' 'Return to Recovery')"
+                printf 'HINT|%s\n' "$(recovery_rt '方向键选择   A / 回车 确认' 'D-PAD Select    A / Enter Confirm')"
+                printf 'DEFAULT|reboot\n'
+                ;;
+            *)
+                printf 'STATUS|%s\n' "$(recovery_rt '仅系统镜像（ARMDECKSYS）已写入并通过校验。' 'System image (ARMDECKSYS) written and verified.')"
+                printf 'STATUS|%s\n' "$(recovery_rt '请选择：立刻启动新系统，或返回 Recovery；当前不会自动重启。' 'Choose: boot the new system now, or return to Recovery (no auto-reboot).')"
+                printf 'ITEM|continue_boot|%s|\n' "$(recovery_rt '立刻启动新系统' 'Boot new system now')"
+                printf 'ITEM|stay_recovery|%s|\n' "$(recovery_rt '返回 Recovery' 'Return to Recovery')"
+                printf 'HINT|%s\n' "$(recovery_rt '方向键选择   A / 回车 确认' 'D-PAD Select    A / Enter Confirm')"
+                printf 'DEFAULT|continue_boot\n'
+                ;;
+        esac
+    } > /tmp/recovery-complete.spec
+    if [ -x /bin/armdeck-recovery ] && [ -e /dev/fb0 ]; then
+        if ! /bin/armdeck-recovery --rotate "${SPLASH_ROTATE:-1}" \
+                --spec /tmp/recovery-complete.spec --choice /tmp/recovery-choice \
+                >/tmp/recovery-ui.out 2>/tmp/recovery-ui.err; then
+            msg "recovery: completion UI returned an error"
+        fi
+    fi
+    if [ ! -s /tmp/recovery-choice ]; then
+        msg "recovery: completion UI unavailable; waiting for /tmp/recovery-choice"
+        while [ ! -s /tmp/recovery-choice ]; do
+            sleep 0.2
+        done
+    fi
+    RECOVERY_CHOICE="$(head -n 1 /tmp/recovery-choice 2>/dev/null | tr -d '[:space:]' || true)"
+    rm -f /tmp/recovery-choice
+    msg "recovery: update completion confirmed action=$RECOVERY_CHOICE"
+    return 0
+}
+
 recovery_auto_update() {
     local mode version target_slot source_dir source_name updir manifest tar_path
     local found dev file base rootdev espdev disk rc status err reboot_req apid upid rel
@@ -2214,14 +2273,60 @@ recovery_auto_update() {
         recovery_update_fail "$err"
         return 1
     fi
-    printf 'TITLE|更新完成\nPHASE|完成\nPERCENT|100\nDETAIL|即将重启\nSTATE|done\nERROR|\n' > /tmp/update-progress
+    printf 'TITLE|更新完成\nPHASE|完成\nPERCENT|100\nDETAIL|等待确认重启\nSTATE|done\nERROR|\n' > /tmp/update-progress
     if [ -n "$upid" ]; then wait "$upid" 2>/dev/null || true; fi
     rm -f "$RECOVERY_ESP_MNT/$RECOVERY_STATE_DIR/update-request.json" \
           "$RECOVERY_ESP_MNT/$RECOVERY_STATE_DIR/update-request.json.bak" 2>/dev/null || true
     sync
     if [ "$reboot_req" = "1" ]; then
-        msg "recovery update: complete, rebooting"
-        recovery_reboot
+        local complete_kind="armdecksys"
+        case "$mode" in
+            esp) complete_kind="boot" ;;
+            image) complete_kind="image" ;;
+            armdecksys)
+                if [ -n "${manifest:-}" ] && [ -f "$manifest" ]; then
+                    # manifest 含 boot 组件时，新 initramfs/kernel 需要重启后才会被加载。
+                    # A boot component in the manifest needs a real reboot to take effect.
+                    if grep -q '"name"[[:space:]]*:[[:space:]]*"boot"' "$manifest" 2>/dev/null || \
+                       grep -q '"path"[[:space:]]*:[[:space:]]*"boot/' "$manifest" 2>/dev/null; then
+                        complete_kind="boot"
+                    fi
+                fi
+                ;;
+        esac
+        msg "recovery update: complete, waiting for user confirmation (kind=$complete_kind)"
+        recovery_update_complete_prompt "$version" "$target_slot" "$complete_kind"
+        if [ "$complete_kind" = "boot" ]; then
+            msg "recovery update: boot component updated, restart required"
+            recovery_reboot
+        fi
+        case "${RECOVERY_CHOICE:-}" in
+            continue_boot)
+                msg "recovery update: user selected boot new system now"
+                recovery_umount_esp || true
+                umount "$RECOVERY_DATA_MNT" 2>/dev/null || true
+                # 重新读取 ESP 状态，拿到刚写入的新槽位后再直接挂载新系统。
+                # Reload ESP state so mount_rootfs_once picks the newly written slot.
+                recovery_state_load
+                recovery_umount_esp || true
+                ;;
+            stay_recovery)
+                msg "recovery update: user selected return to recovery"
+                recovery_umount_esp || true
+                umount "$RECOVERY_DATA_MNT" 2>/dev/null || true
+                RECOVERY_ACTIVE=0
+                recovery_enter "user request"
+                return 0
+                ;;
+            reboot)
+                msg "recovery update: user selected restart"
+                recovery_reboot
+                ;;
+            *)
+                msg "recovery update: unknown completion choice '${RECOVERY_CHOICE:-}', rebooting"
+                recovery_reboot
+                ;;
+        esac
     fi
     RECOVERY_ACTIVE=0
     return 0
@@ -2574,19 +2679,33 @@ mount_rootfs_once() {
 # 读取 ESP 启动状态、检查手动/自动触发条件；按住按键在挂载 rootfs 之前检测。
 # Read ESP boot state and check manual/automatic triggers before mounting rootfs.
 recovery_boot_check
-if [ "$RECOVERY_TRIGGER" = "update-request" ]; then
-    if ! recovery_auto_update; then
-        RECOVERY_TRIGGER="update failed"
-    else
-        RECOVERY_TRIGGER=""
+
+# 进入 Recovery 后由独立静态程序处理菜单、动作、更新和完成确认页面；
+# init 只做 early bring-up 后启动它，程序返回 0 表示继续正常启动。
+# Recovery/update UI and actions are owned by armdeck-recovery --run; init
+# only brings up hardware and invokes it. Exit 0 means continue boot.
+run_recovery_program() {
+    local reason="$1"
+    recovery_prepare_display || true
+    recovery_own_framebuffer || true
+    /bin/armdeck-recovery --run --rotate "${SPLASH_ROTATE:-1}" --reason "$reason" || true
+    RECOVERY_ACTIVE=0
+    RECOVERY_REASON=""
+    recovery_state_load || true
+    recovery_umount_esp || true
+    if [ -e /dev/fb0 ]; then redraw || true; fi
+    if [ -x /bin/splashkey ] && [ "$NOSPLASH" != 1 ] && [ -z "${SPLASHKEY_PID:-}" ]; then
+        /bin/splashkey >/dev/null 2>&1 &
+        SPLASHKEY_PID=$!
     fi
-fi
+}
+
 if [ -n "$RECOVERY_TRIGGER" ]; then
-    recovery_enter "$RECOVERY_TRIGGER"
+    run_recovery_program "$RECOVERY_TRIGGER"
     RECOVERY_TRIGGER=""
 fi
 
-# 关键挂载失败不在 initramfs 里直接落 shell，而是进入 Recovery。
+# 关键挂载失败不在 initramfs 里直接落 shell，而是进入独立 Recovery 程序。
 # Critical mount failures enter Recovery instead of dropping to a rescue shell.
 while :; do
     if mount_rootfs_once; then
@@ -2597,7 +2716,7 @@ while :; do
     mount_rootfs_cleanup
     msg "FATAL: $BOOT_ERROR"
     tick "boot failure: $BOOT_ERROR"
-    recovery_enter "mount failed: $BOOT_ERROR"
+    run_recovery_program "mount failed: $BOOT_ERROR"
 done
 
 # Never let systemd-firstboot take over the console. The image build used to

@@ -372,7 +372,7 @@ if [[ ":KONKR Pocket FIT:" =~ ":$SYS_ID:" ]]; then
   export STEAM_DISPLAY_REFRESH_LIMITS=144
 fi
 
-if [[ ":Retroid Pocket 5:Retroid Pocket Flip2:" =~ ":$SYS_ID:" ]]; then
+if [[ ":Retroid Pocket 5:Retroid Pocket 5 Visionox:Retroid Pocket Flip2:Retroid Pocket Flip2 Visionox:" =~ ":$SYS_ID:" ]]; then
   ORIENTATION=left
   CUSTOM_REFRESH_RATES=60
   OUTPUT_CONNECTOR='*,DSI-1'
@@ -431,4 +431,60 @@ if [[ ":AYANEO Pocket Air Mini:" =~ ":$SYS_ID:" ]]; then
   OUTPUT_CONNECTOR='*,DSI-1'
 
   export STEAM_DISPLAY_REFRESH_LIMITS=40,60
+fi
+
+# ArmDeck QCOM SM8250+ 新机型 gamescope 面板参数（盲适配，待实机验证）。
+# 以下分支按 DTB model 匹配，仅设置面板方向、刷新率与输出参数。
+#
+# ArmDeck QCOM SM8250+ new-model gamescope panel quirks (blind support,
+# on-device verification pending). Each branch matches the DTB model and only
+# sets panel orientation, refresh rates and output parameters.
+
+# AYN Thor Lite：右侧竖屏，DSI-1/DSI-2 输出，60Hz。
+# AYN Thor Lite: right portrait panel, DSI-1/DSI-2 output, 60 Hz.
+if [[ ":AYN Thor Lite:" =~ ":$SYS_ID:" ]]; then
+  ORIENTATION=right
+  CUSTOM_REFRESH_RATES=60
+  OUTPUT_CONNECTOR='*,DSI-1,DSI-2'
+  FAKE_OUTPUT_MM=177x100
+  export STEAM_DISPLAY_REFRESH_LIMITS=60
+fi
+
+# MANGMI Air Y Pro：内置横向面板，DSI-1 输出，60Hz。
+# MANGMI Air Y Pro: internal landscape panel, DSI-1 output, 60 Hz.
+if [[ ":MANGMI Air Y Pro:" =~ ":$SYS_ID:" ]]; then
+  PANEL_TYPE=internal
+  ORIENTATION=""
+  CUSTOM_REFRESH_RATES=60
+  OUTPUT_CONNECTOR='*,DSI-1'
+  FAKE_OUTPUT_MM=120x90
+  export STEAM_DISPLAY_REFRESH_LIMITS=60
+fi
+
+# MANGMI Pocket Max：左侧竖屏，DSI-1 输出，60Hz。
+# MANGMI Pocket Max: left portrait panel, DSI-1 output, 60 Hz.
+if [[ ":MANGMI Pocket Max:" =~ ":$SYS_ID:" ]]; then
+  ORIENTATION=left
+  CUSTOM_REFRESH_RATES=60
+  OUTPUT_CONNECTOR='*,DSI-1'
+  export STEAM_DISPLAY_REFRESH_LIMITS=60
+fi
+
+# AYANEO Pocket S 1K：右侧竖屏，DSI-1 输出，60Hz。
+# AYANEO Pocket S 1K: right portrait panel, DSI-1 output, 60 Hz.
+if [[ ":AYANEO Pocket S 1K:" =~ ":$SYS_ID:" ]]; then
+  ORIENTATION=right
+  CUSTOM_REFRESH_RATES=60
+  OUTPUT_CONNECTOR='*,DSI-1'
+  export STEAM_DISPLAY_REFRESH_LIMITS=60
+fi
+
+# AYANEO Pocket S Mini：倒置面板，DSI-1 输出，60Hz。
+# AYANEO Pocket S Mini: upside-down panel, DSI-1 output, 60 Hz.
+if [[ ":AYANEO Pocket S Mini:" =~ ":$SYS_ID:" ]]; then
+  ORIENTATION=upsidedown
+  CUSTOM_REFRESH_RATES=60
+  OUTPUT_CONNECTOR='*,DSI-1'
+  FAKE_OUTPUT_MM=120x90
+  export STEAM_DISPLAY_REFRESH_LIMITS=60
 fi

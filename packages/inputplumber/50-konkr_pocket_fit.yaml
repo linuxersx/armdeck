@@ -1,0 +1,58 @@
+# KONKR Pocket FIT — ArmDeck InputPlumber 设备配置（覆盖上游同名文件）
+# 按 DTB model/compatible 匹配；MCU default 模式，辅助键走预置 konkr2 map。
+# 默认 target deck-uhid；键盘/鼠标 target 保留给辅助键。
+# 盲适配，待实机验证。
+# KONKR Pocket FIT — ArmDeck InputPlumber device config (overrides upstream file)
+# Matches by DTB model/compatible; MCU runs in default mode with prebuilt konkr2 map for aux keys.
+# Default target deck-uhid; keyboard/mouse targets remain for auxiliary keys.
+# Blind support, pending on-device verification.
+version: 1
+kind: CompositeDevice
+name: KONKR Pocket FIT
+options:
+  auto_manage: true
+matches:
+  - udev:
+      sys_path: /sys/firmware/devicetree/base
+      attributes:
+        - name: model
+          value: KONKR Pocket FIT
+  - udev:
+      sys_path: /sys/firmware/devicetree/base
+      attributes:
+        - name: compatible
+          value: konkr,pocket-fit
+source_devices:
+  # AYANEO/DInput 模式手柄（4001:0428）/ AYANEO/DInput-mode gamepad (4001:0428)
+  - group: gamepad
+    capability_map_id: konkr2
+    evdev:
+      name: AYANEO Controller
+      vendor_id: "4001"
+      product_id: "0428"
+      handler: event*
+  # 同设备 hidraw 震动输出 / Force-feedback output on the same HID device
+  - group: gamepad
+    hidraw:
+      vendor_id: 0x4001
+      product_id: 0x0428
+      interface_num: 0
+  # XInput 模式模拟手柄（045e:028e）/ XInput-mode pad (045e:028e)
+  - group: gamepad
+    evdev:
+      phys_path: usb-0001:01:00.0-1/input0
+      vendor_id: "045e"
+      product_id: "028e"
+      handler: event*
+  # 辅助按键与上排背键 / Auxiliary buttons and upper back buttons
+  - group: keyboard
+    capability_map_id: konkr2
+    evdev:
+      name: AYANEO DEVICE
+      vendor_id: "1c4f"
+      product_id: "0002"
+      handler: event*
+target_devices:
+  - deck-uhid
+  - keyboard
+  - mouse

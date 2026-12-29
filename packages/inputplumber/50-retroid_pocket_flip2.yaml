@@ -1,0 +1,41 @@
+# Retroid Pocket Flip2（含 Visionox 面板变体）— ArmDeck InputPlumber 设备配置
+# 按 DTB model/compatible 匹配；内核 retroid 驱动按机身丝印（任天堂布局）上报 A/B/X/Y，
+# armdeck_retroid map 保持同码透传，不做二次交换。默认 target deck-uhid。
+# 盲适配，待实机验证。
+# Retroid Pocket Flip2 (including Visionox panel variant) — ArmDeck InputPlumber device config
+# Matches by DTB model/compatible; the kernel retroid driver reports A/B/X/Y by printed
+# silkscreen (nintendo layout), and armdeck_retroid passes them through same-code.
+# Default target deck-uhid. Blind support, pending on-device verification.
+version: 1
+kind: CompositeDevice
+name: Retroid Pocket Flip 2
+options:
+  auto_manage: true
+matches:
+  - udev:
+      sys_path: /sys/firmware/devicetree/base
+      attributes:
+        - name: model
+          value: Retroid Pocket Flip2
+  - udev:
+      sys_path: /sys/firmware/devicetree/base
+      attributes:
+        - name: model
+          value: Retroid Pocket Flip2 Visionox
+  - udev:
+      sys_path: /sys/firmware/devicetree/base
+      attributes:
+        - name: compatible
+          value: retroidpocket,rpflip2
+source_devices:
+  # Retroid Pocket 手柄（丝印透传）/ Retroid Pocket Gamepad (silkscreen pass-through)
+  - group: gamepad
+    capability_map_id: armdeck_retroid
+    evdev:
+      name: Retroid Pocket Gamepad
+      phys_path: retroid-pocket-gamepad/input0
+      vendor_id: "2020"
+      product_id: "3001"
+      handler: event*
+target_devices:
+  - deck-uhid

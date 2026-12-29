@@ -2,7 +2,7 @@
 REPO := $(patsubst %/,%,$(dir $(abspath $(lastword $(MAKEFILE_LIST)))))
 DIST := distributions/armdeck
 KERNEL_TREE ?= linux-mtk-qcom
-CTR_KERNEL ?= kernel-builder-mtkqcom
+CTR_KERNEL ?= armdeck-unified-builder
 CTR_UNIFIED ?= armdeck-unified-builder
 ASSETS ?= $(REPO)/packages/linux/out/unified-assets
 # 两分区整卡镜像：p1 ESP + p2 btrfs(ARMDECK，含 rootfs A/B + @home/@var/@overlayA/B)。

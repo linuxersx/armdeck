@@ -1,0 +1,9 @@
+# KONKR Pocket FIT Elite 的 WCD939x SoundWire 保持唤醒，用于耳机孔检测。
+# 仅当 armdeck-udev-env 输出 ARMDECK_KONKR_PFE=1 时生效，覆盖两个平台
+# SoundWire 控制器及其 sdw 设备。
+# Keep WCD939x SoundWire awake on the KONKR Pocket FIT Elite for jack detection.
+# Applies only when armdeck-udev-env emits ARMDECK_KONKR_PFE=1, covering both
+# platform SoundWire controllers and their sdw devices.
+ACTION=="bind", SUBSYSTEM=="platform", KERNEL=="6ad0000.soundwire", IMPORT{program}="/usr/bin/armdeck-udev-env", ENV{ARMDECK_KONKR_PFE}=="1", ATTR{power/control}="on"
+ACTION=="bind", SUBSYSTEM=="platform", KERNEL=="7630000.soundwire", IMPORT{program}="/usr/bin/armdeck-udev-env", ENV{ARMDECK_KONKR_PFE}=="1", ATTR{power/control}="on"
+ACTION=="bind", SUBSYSTEM=="soundwire", KERNEL=="sdw:*", IMPORT{program}="/usr/bin/armdeck-udev-env", ENV{ARMDECK_KONKR_PFE}=="1", ATTR{power/control}="on"

@@ -1,0 +1,63 @@
+# KONKR Pocket FIT Elite 系统按键映射（konkr_sysbtn serdev 驱动）。
+# KONKR Pocket FIT Elite system button map (konkr_sysbtn serdev driver).
+#
+# konkr_sysbtn 内核驱动读取 AYANEO MCU UART，把系统按键报告为 BTN_TRIGGER_HAPPY1..5。
+# KONKR -> Guide；两个额外肩键映射为 LeftPaddle2/RightPaddle2 背键；
+# 其余两个前键映射为键盘 F 键，可绑定为快捷键。
+# The konkr_sysbtn kernel serdev driver reads the AYANEO MCU UART and emits system
+# buttons as BTN_TRIGGER_HAPPY1..5. KONKR -> Guide; the two extra shoulder buttons
+# become LeftPaddle2/RightPaddle2 paddles; the remaining two front buttons map to
+# keyboard F-keys so they can be bound as hotkeys.
+#
+# 设备还有两个物理背键，但 MCU 不上报（见 serdev 设备的 key_lc_back/key_rc_back sysfs）。
+# The device also has two physical back buttons, but the MCU emits nothing for them
+# (see key_lc_back/key_rc_back sysfs attributes on the serdev device).
+version: 2
+kind: CapabilityMap
+name: ArmDeck KONKR System Buttons
+id: konkr_sysbtn
+mapping:
+  - name: Front-bottom-right (KeyF1)
+    source_events:
+      - evdev:
+          event_type: KEY
+          event_code: BTN_TRIGGER_HAPPY1
+          value_type: button
+    target_event:
+      keyboard: KeyF1
+  - name: KONKR (Guide)
+    source_events:
+      - evdev:
+          event_type: KEY
+          event_code: BTN_TRIGGER_HAPPY2
+          value_type: button
+    target_event:
+      gamepad:
+        button: Guide
+  - name: Left extra shoulder (LeftPaddle2)
+    source_events:
+      - evdev:
+          event_type: KEY
+          event_code: BTN_TRIGGER_HAPPY3
+          value_type: button
+    target_event:
+      gamepad:
+        button: LeftPaddle2
+  - name: Right extra shoulder (RightPaddle2)
+    source_events:
+      - evdev:
+          event_type: KEY
+          event_code: BTN_TRIGGER_HAPPY4
+          value_type: button
+    target_event:
+      gamepad:
+        button: RightPaddle2
+  - name: Front-top-right (KeyF2)
+    source_events:
+      - evdev:
+          event_type: KEY
+          event_code: BTN_TRIGGER_HAPPY5
+          value_type: button
+    target_event:
+      keyboard: KeyF2
+filtered_events: []

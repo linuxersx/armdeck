@@ -1,3 +1,3 @@
-import { VFC } from 'react';
-declare const TwitterIcon: VFC<any>;
+import { FC } from 'react';
+declare const TwitterIcon: FC<any>;
 export default TwitterIcon;

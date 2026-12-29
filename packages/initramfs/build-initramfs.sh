@@ -181,7 +181,7 @@ if [ "${INCLUDE_QCOM:-1}" = 1 ] && [ -d "$ROOT_DIR/packages/firmware/qcom" ]; th
     if [ -d "$qsrc/qcom" ]; then
         mkdir -p "$fdst/qcom"
         find "$qsrc/qcom" -maxdepth 1 -type f -exec cp -a {} "$fdst/qcom/" \;
-        for soc in sm8550 sm8650 sm8750; do
+        for soc in sm8250 sm8550 sm8650 sm8750; do
             [ -d "$qsrc/qcom/$soc" ] || continue
             mkdir -p "$fdst/qcom/$soc"
             find "$qsrc/qcom/$soc" -maxdepth 1 -type f -name '*zap*' \
@@ -353,7 +353,9 @@ depmod -b "$STAGE" "$KREL" 2>/dev/null || true
 
 # If modprobe metadata did not resolve a module (e.g. it is built in), make
 # sure a common path exists; otherwise the initramfs will report a clear error.
-if [ ! -e "$STAGE/lib/modules/$KREL/kernel/fs/overlayfs/overlay.ko" ]; then
+if grep -q '^CONFIG_OVERLAY_FS=y' "$KERNEL_SRC/.config" 2>/dev/null; then
+    log "overlayfs is built-in (CONFIG_OVERLAY_FS=y); no overlay.ko needed"
+elif [ ! -e "$STAGE/lib/modules/$KREL/kernel/fs/overlayfs/overlay.ko" ]; then
     die "overlay.ko was not included; check CONFIG_OVERLAY_FS=m"
 fi
 if grep -q '^CONFIG_ARM_SMMU=m' "$KERNEL_SRC/.config" 2>/dev/null &&

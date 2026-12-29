@@ -45,19 +45,50 @@ last_idle=""
 tick=0
 fails=0
 last_recover=0
+attempts=0
 
 # 软重连只动 UDC 的 soft_connect 开关，不重建 FunctionFS/gadget。
 soft_reconnect() {
-    now=$(date +%s 2>/dev/null || echo 0)
-    if [ $((now - last_recover)) -lt 60 ]; then
-        return 1
-    fi
-    last_recover="$now"
-    log "soft reconnect UDC $udc (state=$(cat "$statef" 2>/dev/null || echo unknown))"
+    log "soft reconnect UDC $udc attempt=$attempts (state=$(cat "$statef" 2>/dev/null || echo unknown))"
     echo disconnect > "$softf" 2>/dev/null || return 1
     sleep 1
     echo connect > "$softf" 2>/dev/null || return 1
+    sleep 1
     return 0
+}
+
+# 部分 Odin3 deep 唤醒后仅 soft_connect 无法恢复 PHY/D+；周期切换一次
+# usb_role（device -> none -> device）等价于不断开数据线重新枚举。
+role_cycle() {
+    rolef=""
+    for f in /sys/class/usb_role/*/role; do
+        [ -e "$f" ] || continue
+        rolef="$f"
+        break
+    done
+    [ -n "$rolef" ] || return 0
+    role="$(cat "$rolef" 2>/dev/null || true)"
+    [ -n "$role" ] && [ "$role" != none ] || return 0
+    log "role cycle $rolef: $role -> none -> $role"
+    echo none > "$rolef" 2>/dev/null || return 1
+    sleep 1
+    echo "$role" > "$rolef" 2>/dev/null || return 1
+    sleep 1
+    return 0
+}
+
+try_recover() {
+    now=$(date +%s 2>/dev/null || echo 0)
+    if [ $((now - last_recover)) -lt 15 ]; then
+        return 1
+    fi
+    last_recover="$now"
+    attempts=$((attempts + 1))
+    # 偶数次尝试先做 role cycle，覆盖 powerd resume 后软重连未生效的场景。
+    if [ $((attempts % 2)) -eq 0 ]; then
+        role_cycle || true
+    fi
+    soft_reconnect
 }
 
 while :; do
@@ -81,6 +112,7 @@ while :; do
             last_idle=""
             tick=0
             fails=0
+            attempts=0
             continue
         fi
         if [ "$cur" = suspended ]; then
@@ -108,11 +140,12 @@ while :; do
     fi
 
     # 只有设备侧 adbd/ep1 都活着、UDC 仍绑定，只是状态没到 configured
-    # （不是 suspended）时，连续 3 次失败（约 30s）后做一次软重连。
+    # （不是 suspended）时，连续 2 次失败（约 20s）后尝试恢复：第一次
+    # soft_connect，第二次再叠加 usb_role cycle，之后每 15s 限速重试。
     if [ -n "$adbd_pid" ] && [ "$ep1" = yes ] && [ "$bound" = "$udc" ]; then
         fails=$((fails + 1))
-        if [ "$fails" -ge 3 ]; then
-            if soft_reconnect; then
+        if [ "$fails" -ge 2 ]; then
+            if try_recover; then
                 fails=0
             fi
         fi

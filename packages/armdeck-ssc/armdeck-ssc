@@ -1,13 +1,24 @@
 #!/bin/sh
-# ArmDeck Snapdragon Sensor Core bring-up (Qualcomm ADSP sensors PD).
+# Copyright (c) 2026 ArmDeck
+# ArmDeck Snapdragon Sensor Core（SSC，ADSP 上的 IMU）启动脚本。
 #
 # Odin 2 / Portal / Odin 3 / Thor 的 IMU（陀螺仪+加速度计）挂在 ADSP 的
-# Sensor Core 上，不在 I2C。启动流程：
-#   1. 把本机型的 SSC 配置/注册表复制到 /run/armdeck/ssc
-#   2. 等 /dev/fastrpc-adsp（或 -secure）出现
+# Sensor Core 上，不走 I2C。启动流程：
+#   1. 按 DTB model/compatible 选择机型，把 SSC 配置/注册表复制到 /run/armdeck/ssc
+#   2. 等待 /dev/fastrpc-adsp（或 -secure）出现
 #   3. hexagonrpcd 以 -s 附加 SensorsPD，-R 指向配置目录
 #
-# 关闭：/etc/armdeck/gyro.conf 里写 ARMDECK_GYRO=0
+# 关闭方式：在 /etc/armdeck/gyro.conf 中写 ARMDECK_GYRO=0。
+#
+# ArmDeck Snapdragon Sensor Core (SSC, IMU on the Qualcomm ADSP) bring-up script.
+#
+# The IMU (gyroscope + accelerometer) on Odin 2 / Portal / Odin 3 / Thor lives
+# on the ADSP Sensor Core instead of I2C. Startup sequence:
+#   1. Select the model from DTB model/compatible and copy its SSC config/registry to /run/armdeck/ssc
+#   2. Wait for /dev/fastrpc-adsp (or -secure)
+#   3. Run hexagonrpcd with -s to attach SensorsPD and -R pointing at the config directory
+#
+# Disable with ARMDECK_GYRO=0 in /etc/armdeck/gyro.conf.
 set -eu
 
 DT=/sys/firmware/devicetree/base
@@ -15,6 +26,8 @@ compat="$(tr '\0' '\n' < "$DT/compatible" 2>/dev/null || true)"
 model="$(tr -d '\0' < "$DT/model" 2>/dev/null || true)"
 
 # MTK 没有 ADSP Sensor Core；unit 的 ExecCondition 已提前跳过，这里再兜底。
+# MTK has no ADSP Sensor Core; the unit's ExecCondition already skips it and
+# this check is a fallback.
 case "$compat" in
     *qcom,*) ;;
     *) echo "armdeck-ssc: non-QCOM platform, skipping"; exit 0 ;;
@@ -22,12 +35,23 @@ esac
 
 id=""
 
+# 按 DTB compatible/model 逐机型选择 SSC 数据目录；空 id 表示该机型无需加载。
+# Pick the per-model SSC data directory from DTB compatible/model; an empty id
+# means the model needs no SSC data.
 case "$compat $model" in
     *ayn,odin2portal*|*"Odin 2 Portal"*) id=ayn-odin-2-portal ;;
     *ayn,odin3portal*|*"Odin 3 Portal"*) id=ayn-odin-3-portal ;;
     *ayn,odin3*|*"Odin 3"*)               id=ayn-odin-3 ;;
+    *ayn,thor-lite*|*"AYN Thor Lite"*)    id="" ;;
     *ayn,thor*|*"Thor"*)                  id=ayn-thor ;;
+    *ayn,odin2mini*|*ayntec,odin2mini*|*"AYN Odin 2 Mini"*) id="" ;;
     *ayn,odin2*|*"Odin 2"*)               id=ayn-odin-2 ;;
+    *ayaneo,pocket-ds*|*"AYANEO Pocket DS"*) id=ayaneo-pocket-ds ;;
+    *ayaneo,pocket-s2*|*"AYANEO Pocket S2"*) id=ayaneo-pocket-s2 ;;
+    *konkr,pocket-fit-elite*|*"KONKR Pocket FIT Elite"*) id="" ;;
+    *konkr,pocket-fit*|*"KONKR Pocket FIT"*) id=konkr-pocket-fit ;;
+    *retroidpocket,rp6*|*"Retroid Pocket 6"*)   id=retroid-pocket-6 ;;
+    *retroidpocket,rpnova*|*retroidpocket,nova*|*"Retroid Pocket Nova"*) id=retroid-pocket-nova ;;
 esac
 
 [ -n "$id" ] || exit 0

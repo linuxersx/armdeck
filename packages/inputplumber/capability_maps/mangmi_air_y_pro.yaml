@@ -1,0 +1,223 @@
+# ArmDeck MANGMI Air Y Pro 丝印手柄映射。
+# ArmDeck MANGMI Air Y Pro silkscreen gamepad map.
+#
+# 内核 mangmi 驱动已通过 DTS gamepad-layout="nintendo" 按机身丝印上报 A/B/X/Y，
+# 这里保持面键同码透传，不做 North/West 或 East/South 交换。
+# The kernel mangmi driver reports A/B/X/Y by printed silkscreen via DTS
+# gamepad-layout="nintendo"; face buttons pass through same-code with no swaps here.
+# 扳机为 BTN_TL2/BTN_TR2（button 类型 trigger）；KEY_BACK 为 QuickAccess。
+# Triggers are BTN_TL2/BTN_TR2 (button-typed trigger); KEY_BACK is QuickAccess.
+version: 2
+kind: CapabilityMap
+name: ArmDeck MANGMI Air Y Pro Silkscreen
+id: mangmi_air_y_pro
+mapping:
+  - name: BTN_MODE
+    source_events:
+      - evdev:
+          event_type: KEY
+          event_code: BTN_MODE
+          value_type: button
+    target_event:
+      gamepad:
+        button: Guide
+  - name: A Button
+    source_events:
+      - evdev:
+          event_type: KEY
+          event_code: BTN_SOUTH
+          value_type: button
+    target_event:
+      gamepad:
+        button: South
+  - name: B Button
+    source_events:
+      - evdev:
+          event_type: KEY
+          event_code: BTN_EAST
+          value_type: button
+    target_event:
+      gamepad:
+        button: East
+  - name: X Button
+    source_events:
+      - evdev:
+          event_type: KEY
+          event_code: BTN_NORTH
+          value_type: button
+    target_event:
+      gamepad:
+        button: North
+  - name: Y Button
+    source_events:
+      - evdev:
+          event_type: KEY
+          event_code: BTN_WEST
+          value_type: button
+    target_event:
+      gamepad:
+        button: West
+  - name: BTN_START
+    source_events:
+      - evdev:
+          event_type: KEY
+          event_code: BTN_START
+          value_type: button
+    target_event:
+      gamepad:
+        button: Start
+  - name: BTN_SELECT
+    source_events:
+      - evdev:
+          event_type: KEY
+          event_code: BTN_SELECT
+          value_type: button
+    target_event:
+      gamepad:
+        button: Select
+  # 机身 Back 键 -> Steam 右侧栏 / Body Back button -> Steam Quick Access
+  - name: BTN_BACK
+    source_events:
+      - evdev:
+          event_type: KEY
+          event_code: BTN_BACK
+          value_type: button
+    target_event:
+      gamepad:
+        button: QuickAccess
+  - name: BTN_TL
+    source_events:
+      - evdev:
+          event_type: KEY
+          event_code: BTN_TL
+          value_type: button
+    target_event:
+      gamepad:
+        button: LeftBumper
+  - name: BTN_TR
+    source_events:
+      - evdev:
+          event_type: KEY
+          event_code: BTN_TR
+          value_type: button
+    target_event:
+      gamepad:
+        button: RightBumper
+  - name: BTN_THUMBL
+    source_events:
+      - evdev:
+          event_type: KEY
+          event_code: BTN_THUMBL
+          value_type: button
+    target_event:
+      gamepad:
+        button: LeftStick
+  - name: BTN_THUMBR
+    source_events:
+      - evdev:
+          event_type: KEY
+          event_code: BTN_THUMBR
+          value_type: button
+    target_event:
+      gamepad:
+        button: RightStick
+  # 扳机为 BTN_TL2/BTN_TR2 / Triggers are BTN_TL2/BTN_TR2
+  - name: LeftTrigger
+    source_events:
+      - evdev:
+          event_type: KEY
+          event_code: BTN_TL2
+          value_type: trigger
+    target_event:
+      gamepad:
+        trigger:
+          name: LeftTrigger
+  - name: RightTrigger
+    source_events:
+      - evdev:
+          event_type: KEY
+          event_code: BTN_TR2
+          value_type: trigger
+    target_event:
+      gamepad:
+        trigger:
+          name: RightTrigger
+  - name: DPad Left
+    source_events:
+      - evdev:
+          event_type: ABS
+          event_code: ABS_HAT0X
+          value_type: button
+          axis_direction: negative
+    target_event:
+      gamepad:
+        button: DPadLeft
+  - name: DPad Right
+    source_events:
+      - evdev:
+          event_type: ABS
+          event_code: ABS_HAT0X
+          value_type: button
+          axis_direction: positive
+    target_event:
+      gamepad:
+        button: DPadRight
+  - name: DPad Up
+    source_events:
+      - evdev:
+          event_type: ABS
+          event_code: ABS_HAT0Y
+          value_type: button
+          axis_direction: negative
+    target_event:
+      gamepad:
+        button: DPadUp
+  - name: DPad Down
+    source_events:
+      - evdev:
+          event_type: ABS
+          event_code: ABS_HAT0Y
+          value_type: button
+          axis_direction: positive
+    target_event:
+      gamepad:
+        button: DPadDown
+  - name: Left Stick
+    source_events:
+      - evdev:
+          event_type: ABS
+          event_code: ABS_X
+          value_type: joystick_x
+      - evdev:
+          event_type: ABS
+          event_code: ABS_Y
+          value_type: joystick_y
+    target_event:
+      gamepad:
+        axis:
+          name: LeftStick
+  - name: Right Stick
+    source_events:
+      - evdev:
+          event_type: ABS
+          event_code: ABS_RX
+          value_type: joystick_x
+      - evdev:
+          event_type: ABS
+          event_code: ABS_RY
+          value_type: joystick_y
+    target_event:
+      gamepad:
+        axis:
+          name: RightStick
+  # GPIO Back 键 -> QuickAccess / GPIO Back button -> QuickAccess
+  - name: Back Button (GPIO)
+    source_events:
+      - evdev:
+          event_type: KEY
+          event_code: KEY_BACK
+          value_type: button
+    target_event:
+      gamepad:
+        button: QuickAccess
+filtered_events: []

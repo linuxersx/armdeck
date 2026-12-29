@@ -17,6 +17,7 @@
 #include <glob.h>
 #include <limits.h>
 #include <linux/fs.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -32,6 +33,9 @@
 #include <time.h>
 #include <unistd.h>
 
+#ifndef FICLONE
+#define FICLONE _IOW(0x94, 9, int)
+#endif
 #ifndef BTRFS_IOC_SUBVOL_CREATE
 struct btrfs_ioctl_vol_args_local {
     long long fd;
@@ -1040,44 +1044,180 @@ static int online_feed_parse(const char *js, size_t len, OnlineFeed *f)
     return f->count > 0 ? 0 : -1;
 }
 
-static int curl_fetch_feed(const char *url, const char *out, char *err, size_t errsz)
+/* GitHub Release 下载会跳转到 release-assets.githubusercontent.com，
+ * 该域名在部分网络不可达。对 github.com URL 内置几个加速前缀，超时后按顺序回退；
+ * 所有源都失败后才报告超时/失败。 */
+static const char *const github_mirrors[] = {
+    "https://ghproxy.net/",
+    "https://gh-proxy.com/",
+    "https://ghfast.top/",
+    NULL
+};
+#define GITHUB_MIRROR_COUNT ((int)(sizeof(github_mirrors) / sizeof(github_mirrors[0]) - 1))
+/* 0 = 直连；1..GITHUB_MIRROR_COUNT 对应 github_mirrors[i-1]。
+ * 若 feed 是通过某个加速源取到的，资产下载优先复用同一加速源。 */
+static int g_mirror_pref = 0;
+
+static int is_github_url(const char *url)
 {
+    return url && !strncmp(url, "https://github.com/", 19);
+}
+
+static int url_candidate_count(const char *url)
+{
+    return is_github_url(url) ? 1 + GITHUB_MIRROR_COUNT : 1;
+}
+
+static int build_url_candidate(const char *url, int idx, char *out, size_t outn)
+{
+    if (idx == 0) {
+        int n = snprintf(out, outn, "%s", url);
+        return n > 0 && (size_t)n < outn ? 0 : -1;
+    }
+    if (!is_github_url(url) || idx < 0 || idx > GITHUB_MIRROR_COUNT) return -1;
+    int n = snprintf(out, outn, "%s%s", github_mirrors[idx - 1], url);
+    return n > 0 && (size_t)n < outn ? 0 : -1;
+}
+
+static int build_url_order(const char *url, int *order, int max_order)
+{
+    int total = url_candidate_count(url);
+    int k = 0;
+    if (total > max_order) total = max_order;
+    if (!is_github_url(url)) {
+        if (max_order > 0) order[0] = 0;
+        return 1;
+    }
+    if (g_mirror_pref > 0 && g_mirror_pref <= GITHUB_MIRROR_COUNT)
+        order[k++] = g_mirror_pref;
+    else
+        order[k++] = 0;
+    for (int i = 1; i <= GITHUB_MIRROR_COUNT && k < max_order; i++) {
+        if (i == g_mirror_pref) continue;
+        order[k++] = i;
+    }
+    if (g_mirror_pref > 0 && k < max_order) order[k++] = 0;
+    return k;
+}
+
+static pid_t spawn_curl_feed(const char *url, const char *out,
+                             int connect_timeout, int max_time)
+{
+    pid_t pid = fork();
+    if (pid != 0) return pid;
     const char *allow = getenv("ARMDECK_UPDATE_ALLOW_HTTP");
     int insecure = allow && allow[0] && strcmp(allow, "0");
-    pid_t pid = fork();
-    if (pid < 0) { snprintf(err, errsz, "fork failed"); return -1; }
-    if (pid == 0) {
-        const char *argv[32];
-        int k = 0;
-        argv[k++] = "curl";
-        argv[k++] = "-q";
-        argv[k++] = "-fsSL";
-        argv[k++] = "--connect-timeout";
-        argv[k++] = "8";
-        argv[k++] = "--max-time";
-        argv[k++] = "20";
-        if (!insecure) {
-            argv[k++] = "--proto";
-            argv[k++] = "=https";
-            argv[k++] = "--proto-redir";
-            argv[k++] = "=https";
-        }
-        argv[k++] = "-H";
-        argv[k++] = "Accept: application/json";
-        argv[k++] = "-o";
-        argv[k++] = out;
-        argv[k++] = url;
-        argv[k] = NULL;
-        execvp("curl", (char *const *)argv);
-        _exit(127);
+    const char *argv[40];
+    int k = 0;
+    char ct[16], mt[16];
+    snprintf(ct, sizeof(ct), "%d", connect_timeout);
+    snprintf(mt, sizeof(mt), "%d", max_time);
+    argv[k++] = "curl";
+    argv[k++] = "-q";
+    argv[k++] = "-fsL";
+    argv[k++] = "--connect-timeout";
+    argv[k++] = ct;
+    argv[k++] = "--max-time";
+    argv[k++] = mt;
+    if (!insecure) {
+        argv[k++] = "--proto";
+        argv[k++] = "=https";
+        argv[k++] = "--proto-redir";
+        argv[k++] = "=https";
     }
-    int st = 0;
-    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
-    if (WIFEXITED(st) && WEXITSTATUS(st) == 0) return 0;
-    if (WIFEXITED(st))
-        snprintf(err, errsz, "获取更新源失败（curl 退出码 %d）", WEXITSTATUS(st));
-    else
+    argv[k++] = "-H";
+    argv[k++] = "Accept: application/json";
+    argv[k++] = "-o";
+    argv[k++] = out;
+    argv[k++] = url;
+    argv[k] = NULL;
+    execvp("curl", (char *const *)argv);
+    _exit(127);
+}
+
+static int curl_fetch_feed(const char *url, const char *out, char *err, size_t errsz)
+{
+    /* 并行尝试所有源，谁先成功用谁：国内镜像通常 <1s 返回，直接源超时也不会拖慢检查。 */
+    char cands[8][2048];
+    char tmps[8][PATH_MAX];
+    pid_t pids[8];
+    int n = 0;
+    int total = url_candidate_count(url);
+    if (total > 8) total = 8;
+    for (int idx = 0; idx < total; idx++) {
+        if (build_url_candidate(url, idx, cands[n], sizeof(cands[n])) != 0) continue;
+        snprintf(tmps[n], sizeof(tmps[n]), "%s.%d", out, n);
+        unlink(tmps[n]);
+        pid_t p = spawn_curl_feed(cands[n], tmps[n], 2, 4);
+        if (p <= 0) continue;
+        pids[n] = p;
+        n++;
+    }
+    if (n == 0) {
         snprintf(err, errsz, "获取更新源失败");
+        return -1;
+    }
+
+    int done[8] = {0};
+    int remaining = n;
+    int winner = -1;
+    int last_code = 0;
+    int all_timeout = 1;
+    int tried = 0;
+    while (remaining > 0) {
+        int st = 0;
+        pid_t w = waitpid(-1, &st, WNOHANG);
+        if (w > 0) {
+            int idx = -1;
+            for (int i = 0; i < n; i++) if (!done[i] && pids[i] == w) { idx = i; break; }
+            if (idx >= 0) {
+                done[idx] = 1;
+                remaining--;
+                tried++;
+                if (WIFEXITED(st) && WEXITSTATUS(st) == 0) {
+                    if (winner < 0) winner = idx;
+                } else {
+                    int code = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+                    last_code = code;
+                    if (code != 28) all_timeout = 0;
+                }
+            }
+            if (winner >= 0) {
+                /* 拿到结果后结束其余请求，避免一直等到超时 */
+                for (int i = 0; i < n; i++) {
+                    if (!done[i]) { kill(pids[i], SIGTERM); done[i] = 1; }
+                }
+                break;
+            }
+        } else if (w < 0 && errno != EINTR) {
+            break;
+        } else {
+            struct timespec ts = { 0, 50 * 1000 * 1000 };
+            nanosleep(&ts, NULL);
+        }
+    }
+
+    if (winner >= 0) {
+        /* 清理未完成/失败的临时文件 */
+        for (int i = 0; i < n; i++) {
+            if (i != winner) unlink(tmps[i]);
+        }
+        g_mirror_pref = winner;
+        if (rename(tmps[winner], out) != 0) {
+            unlink(tmps[winner]);
+            snprintf(err, errsz, "读取更新源失败");
+            return -1;
+        }
+        return 0;
+    }
+    for (int i = 0; i < n; i++) unlink(tmps[i]);
+    if (tried == 0) {
+        snprintf(err, errsz, "获取更新源失败");
+    } else if (all_timeout && last_code == 28) {
+        snprintf(err, errsz, "获取更新源失败（所有源连接超时，curl 退出码 %d）", last_code);
+    } else {
+        snprintf(err, errsz, "获取更新源失败（所有源均失败，最后 curl 退出码 %d）", last_code);
+    }
     return -1;
 }
 
@@ -1085,6 +1225,7 @@ static int online_feed_load(OnlineFeed *f, char *feed_url, size_t feed_url_sz,
                             char *err, size_t errsz)
 {
     memset(f, 0, sizeof(*f));
+    g_mirror_pref = 0;
     online_feed_url(feed_url, feed_url_sz);
     char *buf = NULL;
     size_t len = 0;
@@ -1121,17 +1262,73 @@ static int online_feed_load(OnlineFeed *f, char *feed_url, size_t feed_url_sz,
     return 0;
 }
 
+static void system_current_version(char *out, size_t cap);
+
+/* Compare dotted/natural version strings: 1.0.10 > 1.0.2, 1.0.1 > 1.0,
+ * ignores a leading v/V and separators. */
+static int version_cmp(const char *a, const char *b)
+{
+    if (!a) a = "";
+    if (!b) b = "";
+    if (*a == 'v' || *a == 'V') a++;
+    if (*b == 'v' || *b == 'V') b++;
+    while (*a || *b) {
+        while (*a && !isalnum((unsigned char)*a)) a++;
+        while (*b && !isalnum((unsigned char)*b)) b++;
+        if (!*a || !*b) {
+            if (!*a && !*b) return 0;
+            return !*a ? -1 : 1;
+        }
+        int da = isdigit((unsigned char)*a);
+        int db = isdigit((unsigned char)*b);
+        if (da && db) {
+            while (*a == '0') a++;
+            while (*b == '0') b++;
+            const char *sa = a, *sb = b;
+            while (isdigit((unsigned char)*a)) a++;
+            while (isdigit((unsigned char)*b)) b++;
+            size_t la = (size_t)(a - sa), lb = (size_t)(b - sb);
+            if (la != lb) return la < lb ? -1 : 1;
+            int c = memcmp(sa, sb, la);
+            if (c) return c < 0 ? -1 : 1;
+            continue;
+        }
+        if (da != db) return da ? 1 : -1;
+        while (*a && isalpha((unsigned char)*a) &&
+               *b && isalpha((unsigned char)*b)) {
+            int ca = tolower((unsigned char)*a);
+            int cb = tolower((unsigned char)*b);
+            if (ca != cb) return ca < cb ? -1 : 1;
+            a++; b++;
+        }
+        if (isalpha((unsigned char)*a)) return 1;
+        if (isalpha((unsigned char)*b)) return -1;
+    }
+    return 0;
+}
+
+static int version_is_newer_than_current(const char *version)
+{
+    char current[64];
+    system_current_version(current, sizeof(current));
+    if (!current[0]) return 1;
+    return version_cmp(version, current) > 0;
+}
+
 static int online_select_asset(const OnlineFeed *f, const char *want_url,
                                const char *want_mode, const char *want_version,
                                OnlineAsset *out)
 {
     const OnlineAsset *best = NULL;
+    int explicit_target = (want_url && *want_url) ||
+                          (want_version && *want_version);
     if (want_url || want_mode || want_version) {
         for (int i = 0; i < f->count; i++) {
             const OnlineAsset *a = &f->assets[i];
             if (want_url && strcmp(a->url, want_url) != 0) continue;
             if (want_mode && *want_mode && strcmp(a->mode, want_mode) != 0) continue;
             if (want_version && *want_version && strcmp(a->version, want_version) != 0) continue;
+            if (!explicit_target && !version_is_newer_than_current(a->version)) continue;
             best = a;
             break;
         }
@@ -1142,12 +1339,21 @@ static int online_select_asset(const OnlineFeed *f, const char *want_url,
                 const OnlineAsset *a = &f->assets[i];
                 if (strcmp(a->mode, prio[p]) != 0) continue;
                 if (!strcmp(a->mode, "image") && !image_update_enabled()) continue;
-                if (!best || strcmp(a->version, best->version) > 0) best = a;
+                if (!version_is_newer_than_current(a->version)) continue;
+                if (!best || version_cmp(a->version, best->version) > 0) best = a;
             }
         }
         if (!best) {
             for (int i = 0; i < f->count; i++) {
-                if (!strcmp(f->assets[i].mode, "image")) { best = &f->assets[i]; break; }
+                const OnlineAsset *a = &f->assets[i];
+                if (strcmp(a->mode, "image") != 0) continue;
+                /* Keep returning the explicit "image disabled" error for a
+                 * disabled image feed; when enabled, same/older versions are
+                 * not an update. */
+                if (image_update_enabled() &&
+                    !version_is_newer_than_current(a->version)) continue;
+                best = a;
+                break;
             }
         }
     }
@@ -1194,6 +1400,86 @@ static int copy_file_with_progress(const char *src, const char *dst,
     close(out);
     close(in);
     if (rc != 0) { snprintf(err, errsz, "复制更新包失败"); return -1; }
+    return 0;
+}
+
+static int curl_download_candidate(const char *url, const char *tmp,
+                                   const OnlineAsset *a, char *err, size_t errsz,
+                                   int *exit_code)
+{
+    const char *allow = getenv("ARMDECK_UPDATE_ALLOW_HTTP");
+    int insecure = allow && allow[0] && strcmp(allow, "0");
+    if (exit_code) *exit_code = 0;
+    pid_t pid = fork();
+    if (pid < 0) {
+        snprintf(err, errsz, "fork failed");
+        return -1;
+    }
+    if (pid == 0) {
+        const char *argv[40];
+        int k = 0;
+        argv[k++] = "curl";
+        argv[k++] = "-q";
+        argv[k++] = "-fsL";
+        argv[k++] = "--connect-timeout";
+        argv[k++] = "4";
+        argv[k++] = "--speed-time";
+        argv[k++] = "15";
+        argv[k++] = "--speed-limit";
+        argv[k++] = "512";
+        argv[k++] = "--max-time";
+        argv[k++] = "7200";
+        if (!insecure) {
+            argv[k++] = "--proto";
+            argv[k++] = "=https";
+            argv[k++] = "--proto-redir";
+            argv[k++] = "=https";
+        }
+        argv[k++] = "-o";
+        argv[k++] = tmp;
+        argv[k++] = url;
+        argv[k] = NULL;
+        execvp("curl", (char *const *)argv);
+        _exit(127);
+    }
+    int st = 0;
+    int lastpct = -1;
+    for (;;) {
+        pid_t w = waitpid(pid, &st, WNOHANG);
+        if (w == pid) break;
+        if (w < 0 && errno != EINTR) {
+            snprintf(err, errsz, "下载更新包失败");
+            return -1;
+        }
+        struct stat pst;
+        long long cur = (stat(tmp, &pst) == 0) ? (long long)pst.st_size : 0;
+        int pct = (a->size > 0)
+            ? 2 + (int)(58.0 * (double)cur / (double)a->size)
+            : 30;
+        if (pct > 60) pct = 60;
+        if (pct != lastpct) {
+            char d[128];
+            if (a->size > 0)
+                snprintf(d, sizeof(d), "%.1f / %.1f MB",
+                         (double)cur / 1048576.0, (double)a->size / 1048576.0);
+            else
+                snprintf(d, sizeof(d), "%.1f MB", (double)cur / 1048576.0);
+            status_set("downloading", a->mode, a->version, pct, "正在下载更新包",
+                       NULL, url, 0, !strcmp(a->mode, "armdecksys"));
+            lastpct = pct;
+        }
+        struct timespec ts = { 0, 200 * 1000 * 1000 };
+        nanosleep(&ts, NULL);
+    }
+    if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) {
+        int code = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+        if (exit_code) *exit_code = code;
+        if (WIFEXITED(st))
+            snprintf(err, errsz, "下载更新包失败（curl 退出码 %d）", code);
+        else
+            snprintf(err, errsz, "下载更新包失败");
+        return -1;
+    }
     return 0;
 }
 
@@ -1259,73 +1545,32 @@ static int online_download_asset(const OnlineAsset *a, char *out_path, size_t ou
     if (!strncmp(a->url, "file://", 7)) {
         rc = copy_file_with_progress(a->url + 7, tmp, a, err, errsz);
     } else {
-        const char *allow = getenv("ARMDECK_UPDATE_ALLOW_HTTP");
-        int insecure = allow && allow[0] && strcmp(allow, "0");
-        pid_t pid = fork();
-        if (pid < 0) {
-            snprintf(err, errsz, "fork failed");
-            rc = -1;
-        } else if (pid == 0) {
-            const char *argv[32];
-            int k = 0;
-            argv[k++] = "curl";
-            argv[k++] = "-q";
-            argv[k++] = "-fL";
-            argv[k++] = "-sS";
-            argv[k++] = "--connect-timeout";
-            argv[k++] = "10";
-            argv[k++] = "--retry";
-            argv[k++] = "2";
-            argv[k++] = "--retry-delay";
-            argv[k++] = "1";
-            argv[k++] = "--max-time";
-            argv[k++] = "7200";
-            if (!insecure) {
-                argv[k++] = "--proto";
-                argv[k++] = "=https";
-                argv[k++] = "--proto-redir";
-                argv[k++] = "=https";
+        int order[8];
+        char cand[2048];
+        int n = build_url_order(a->url, order, 8);
+        int last_code = 0;
+        int all_timeout = 1;
+        int tried = 0;
+        rc = -1;
+        for (int i = 0; i < n; i++) {
+            if (build_url_candidate(a->url, order[i], cand, sizeof(cand)) != 0) continue;
+            tried++;
+            unlink(tmp);
+            int code = 0;
+            if (curl_download_candidate(cand, tmp, a, err, errsz, &code) == 0) {
+                rc = 0;
+                break;
             }
-            argv[k++] = "-o";
-            argv[k++] = tmp;
-            argv[k++] = a->url;
-            argv[k] = NULL;
-            execvp("curl", (char *const *)argv);
-            _exit(127);
-        } else {
-            int st = 0;
-            int lastpct = -1;
-            for (;;) {
-                pid_t w = waitpid(pid, &st, WNOHANG);
-                if (w == pid) break;
-                if (w < 0 && errno != EINTR) { rc = -1; break; }
-                struct stat pst;
-                long long cur = (stat(tmp, &pst) == 0) ? (long long)pst.st_size : 0;
-                int pct = (a->size > 0)
-                    ? 2 + (int)(58.0 * (double)cur / (double)a->size)
-                    : 30;
-                if (pct > 60) pct = 60;
-                if (pct != lastpct) {
-                    char d[128];
-                    if (a->size > 0)
-                        snprintf(d, sizeof(d), "%.1f / %.1f MB",
-                                 (double)cur / 1048576.0, (double)a->size / 1048576.0);
-                    else
-                        snprintf(d, sizeof(d), "%.1f MB", (double)cur / 1048576.0);
-                    status_set("downloading", a->mode, a->version, pct, "正在下载更新包",
-                               NULL, a->url, 0, !strcmp(a->mode, "armdecksys"));
-                    lastpct = pct;
-                }
-                struct timespec ts = { 0, 200 * 1000 * 1000 };
-                nanosleep(&ts, NULL);
-            }
-            if (rc == 0 && (!WIFEXITED(st) || WEXITSTATUS(st) != 0)) {
-                if (WIFEXITED(st))
-                    snprintf(err, errsz, "下载更新包失败（curl 退出码 %d）", WEXITSTATUS(st));
-                else
-                    snprintf(err, errsz, "下载更新包失败");
-                rc = -1;
-            }
+            last_code = code;
+            if (code != 28) all_timeout = 0;
+        }
+        if (rc != 0) {
+            if (tried == 0)
+                snprintf(err, errsz, "下载更新包失败");
+            else if (all_timeout && last_code == 28)
+                snprintf(err, errsz, "下载更新包失败（所有源连接超时，curl 退出码 %d）", last_code);
+            else
+                snprintf(err, errsz, "下载更新包失败（所有源均失败，最后 curl 退出码 %d）", last_code);
         }
     }
     if (rc != 0) { unlink(tmp); return -1; }
@@ -2013,37 +2258,63 @@ static int default_armdecksys_apply(Ctx *c, Manifest *m, const char *manifest_pa
             return -1;
         }
         progress_set("running", "更新 ARMDECKSYS", target[0] == 'B' ? "写入插槽 B 镜像" : "写入插槽 A 镜像", 12, "0%");
-        char buf[1 << 20];
-        ssize_t n;
-        long long done = 0, total = m->system_size;
-        if (total <= 0) { struct stat st2; fstat(in, &st2); total = st2.st_size; }
-        int lastpct = -1;
-        while ((n = read(in, buf, sizeof(buf))) > 0) {
-            ssize_t off = 0;
-            while (off < n) {
-                ssize_t w = write(out, buf + off, (size_t)(n - off));
-                if (w <= 0) {
-                    close(in); close(out);
-                    result_set("error", 0, "", "写入 rootfs 槽失败", "");
-                    return -1;
+        /* staging 与目标槽同在 ARMDECK_DATA btrfs 上：优先用 FICLONE reflink
+         * 克隆，几乎不占额外空间且瞬时完成；跨文件系统/不支持时回退普通拷贝。
+         * staging and target slot are on the same ARMDECK_DATA btrfs: prefer
+         * FICLONE reflink (O(1), no extra copy), fall back to read/write copy. */
+        int cloned = (ioctl(out, FICLONE, in) == 0);
+        if (!cloned)
+            lseek(in, 0, SEEK_SET);
+        if (cloned) {
+            fsync(out);
+            struct stat st_in = {0}, st_out = {0};
+            if (fstat(in, &st_in) != 0 || fstat(out, &st_out) != 0 ||
+                st_in.st_size != st_out.st_size) {
+                close(in); close(out);
+                result_set("error", 0, "", "写入 rootfs 槽失败", "");
+                return -1;
+            }
+            progress_set("running", "更新 ARMDECKSYS", target[0] == 'B' ? "写入插槽 B 镜像" : "写入插槽 A 镜像", 80, "reflink");
+        } else {
+            char buf[1 << 20];
+            ssize_t n;
+            long long done = 0, total = m->system_size;
+            if (total <= 0) { struct stat st2; fstat(in, &st2); total = st2.st_size; }
+            int lastpct = -1;
+            while ((n = read(in, buf, sizeof(buf))) > 0) {
+                ssize_t off = 0;
+                while (off < n) {
+                    ssize_t w = write(out, buf + off, (size_t)(n - off));
+                    if (w <= 0) {
+                        close(in); close(out);
+                        result_set("error", 0, "", "写入 rootfs 槽失败", "");
+                        return -1;
+                    }
+                    off += w;
                 }
-                off += w;
+                done += n;
+                int pct = 12 + (int)(68.0 * (double)done / (double)total);
+                if (pct != lastpct) {
+                    char d[128];
+                    snprintf(d, sizeof(d), "%.1f / %.1f MB", (double)done/1048576.0, (double)total/1048576.0);
+                    progress_set("running", "更新 ARMDECKSYS", target[0] == 'B' ? "写入插槽 B 镜像" : "写入插槽 A 镜像", pct, d);
+                    lastpct = pct;
+                }
             }
-            done += n;
-            int pct = 12 + (int)(68.0 * (double)done / (double)total);
-            if (pct != lastpct) {
-                char d[128];
-                snprintf(d, sizeof(d), "%.1f / %.1f MB", (double)done/1048576.0, (double)total/1048576.0);
-                progress_set("running", "更新 ARMDECKSYS", target[0] == 'B' ? "写入插槽 B 镜像" : "写入插槽 A 镜像", pct, d);
-                lastpct = pct;
+            fsync(out); close(out); close(in);
+        }
+        if (cloned) close(out);
+        if (cloned) {
+            /* reflink 克隆与原文件共享同一份 COW extents，源文件已通过上面的
+             * SHA256 校验；不再重复整份读取 4.8GB 目标文件。 */
+        } else {
+            char got[65];
+            if (sha256_file(part, got) < 0 || (m->system_sha[0] && strcmp(got, m->system_sha) != 0)) {
+                result_set("error", 0, "", "写入后校验失败", "");
+                return -1;
             }
         }
-        fsync(out); close(out); close(in);
-        char got[65];
-        if (sha256_file(part, got) < 0 || (m->system_sha[0] && strcmp(got, m->system_sha) != 0)) {
-            result_set("error", 0, "", "写入后校验失败", "");
-            return -1;
-        }
+        if (cloned) close(in);
         rename(part, dst);
         sync();
     }
@@ -2511,13 +2782,30 @@ static int online_check_print(int json, int *found, char *err_out, size_t errsz)
 {
     OnlineFeed f;
     char feed_url[2048] = "";
+    char current[64];
+    system_current_version(current, sizeof(current));
     if (online_feed_load(&f, feed_url, sizeof(feed_url), err_out, errsz) != 0)
         return -1;
     for (int i = 0; i < f.count; i++) {
         OnlineAsset *a = &f.assets[i];
         int disabled = !strcmp(a->mode, "image") && !image_update_enabled();
+        int up_to_date = current[0] && version_cmp(a->version, current) <= 0;
         if (json) {
-            if (disabled) {
+            if (up_to_date) {
+                printf("{\"path\":");
+                json_escape_print(a->url);
+                printf(",\"valid\":false,\"online\":true,\"mode\":");
+                json_escape_print(a->mode);
+                printf(",\"version\":");
+                json_escape_print(a->version);
+                printf(",\"current_version\":");
+                json_escape_print(current);
+                printf(",\"error\":\"已是最新版本\",\"up_to_date\":true,\"url\":");
+                json_escape_print(a->url);
+                printf(",\"feed\":");
+                json_escape_print(feed_url);
+                printf("}\n");
+            } else if (disabled) {
                 printf("{\"path\":");
                 json_escape_print(a->url);
                 printf(",\"valid\":false,\"online\":true,\"mode\":\"image\",\"version\":");
@@ -2546,10 +2834,11 @@ static int online_check_print(int json, int *found, char *err_out, size_t errsz)
         } else {
             printf("%s: [online] mode=%s version=%s layout=%lld%s%s\n",
                    a->url, a->mode, a->version, a->layout,
-                   disabled ? " [disabled: 整卡更新暂未开放]" : "",
+                   up_to_date ? " [up-to-date: 已是最新版本]" :
+                   (disabled ? " [disabled: 整卡更新暂未开放]" : ""),
                    a->notes[0] ? a->notes : "");
         }
-        if (!disabled) (*found)++;
+        if (!disabled && !up_to_date) (*found)++;
     }
     return 0;
 }

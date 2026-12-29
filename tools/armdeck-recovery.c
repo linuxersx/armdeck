@@ -22,12 +22,20 @@
 #include <fcntl.h>
 #include <linux/fb.h>
 #include <linux/input.h>
+#include <limits.h>
+#include <signal.h>
+#include <stdarg.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/mount.h>
+#include <sys/reboot.h>
+#include <sys/statvfs.h>
+#include <sys/sysmacros.h>
+#include <sys/wait.h>
 #include <sys/mman.h>
 #include <sys/select.h>
 #include <sys/stat.h>
@@ -93,6 +101,15 @@ static int g_modal_item = -1;
 static int g_modal_sel;          /* 0=Cancel, 1=Confirm */
 static int g_last_key = -1;
 static long long g_last_key_ms;
+
+/* 触摸/点击命中区域：由 draw_frame/draw_modal_card 每次渲染时更新。
+ * Touch hit boxes updated on every render for pointer/touch input. */
+typedef struct { int x, y, w, h, item; } RrRowHit;
+typedef struct { int x, y, w, h, btn; } RrModalHit;
+static RrRowHit g_rr_row_hit[32];
+static int g_rr_nrow_hit;
+static RrModalHit g_rr_modal_hit[4];
+static int g_rr_nmodal_hit;
 
 /* 颜色按帧缓冲实际字节序存放：canvas 中依次为 B,G,R,A。
  * Colors are stored in framebuffer byte order: B,G,R,A in canvas. */
@@ -504,8 +521,8 @@ static int wrap_text(const char *src, int maxw, int th,
 
 static void draw_background(void)
 {
-    unsigned int top = col_rgb(13, 17, 24);
-    unsigned int bot = col_rgb(22, 29, 40);
+    unsigned int top = col_rgb(10, 12, 18);
+    unsigned int bot = col_rgb(14, 17, 26);
     for (int y = 0; y < g_H; y++) {
         int t = g_H > 1 ? y * 255 / (g_H - 1) : 0;
         int r = (int)((top >> 16) & 0xff) * (255 - t) / 255 +
@@ -516,16 +533,16 @@ static void draw_background(void)
                 (int)(bot & 0xff) * t / 255;
         fill_rect(0, y, g_W, 1, col_rgb(r, g, b));
     }
-    /* 顶部细强调线 / Thin top accent line. */
-    fill_rect(0, 0, g_W, 3, col_rgb(94, 234, 212));
 }
 
 typedef struct {
-    int mx, my, content_w;
-    int th, body_h;
-    int title_th;
+    int mx, content_w;
+    int th, body_h, title_th;
+    int title_y;
+    int ul_y, ul_w, ul_h;
     int panel_y, panel_h, panel_pad;
-    int menu_y, row_h, row_gap;
+    int section_y;
+    int list_y, row_h, row_gap;
     int footer_y;
 } Layout;
 
@@ -542,56 +559,67 @@ static int ui_body_font(void)
     return th;
 }
 
+/* Picker 风格布局：居中标题 + 强调下划线 + 居中摘要 + 居中卡片列表 + 底部提示。
+ * Picker-inspired layout: centered title/underline, compact summary, centered
+ * rounded card rows, and a centered footer hint. */
 static void compute_layout(Layout *L, int nitems)
 {
     int th = ui_body_font();
-    int margin_x = (int)(g_W * 0.05 + 0.5);
-    if (margin_x < 16) margin_x = 16;
-    int margin_y = (int)(g_H * 0.025 + 0.5);
-    if (margin_y < 10) margin_y = 10;
+    int margin = g_W * 4 / 100;
+    int min_margin = th * 3 / 2;
+    if (margin < min_margin) margin = min_margin;
+    int safe = g_W - margin * 2;
+    if (safe < th * 12) safe = g_W;
+    int col = g_W * 62 / 100;
+    int min_col = th * 12;
+    int max_col = th * 34;
+    if (col < min_col) col = min_col;
+    if (col > max_col) col = max_col;
+    if (col > safe) col = safe;
+    if (col < th * 10) col = g_W - th * 2;
+
+    int safe_top = g_H * 4 / 100;
+    if (safe_top < th / 2) safe_top = th / 2;
+    int safe_bottom = g_H * 3 / 100;
+    if (safe_bottom < th / 2) safe_bottom = th / 2;
+
     memset(L, 0, sizeof(*L));
     L->th = th;
-    /* 超宽屏时限制内容列宽并居中，避免行被拉得过长。
-     * Constrain and center the content column on ultrawide screens. */
-    int max_w = th * 56;
-    int avail_w = g_W - margin_x * 2;
-    L->content_w = avail_w < max_w ? avail_w : max_w;
-    if (L->content_w < 100) L->content_w = g_W;
-    L->mx = (g_W - L->content_w) / 2;
-    L->my = margin_y;
-    L->title_th = (int)(th * 1.45 + 0.5);
-    L->body_h = th + (int)(th * 0.24 + 0.5);
-    L->panel_pad = (int)(th * 0.35 + 0.5);
-    if (L->panel_pad < 8) L->panel_pad = 8;
-    int ns = g_nstatus > 0 ? g_nstatus : 1;
-    L->panel_y = L->my + L->title_th + (int)(th * 0.30 + 0.5);
-    L->panel_h = L->panel_pad * 2 + ns * L->body_h;
-    int label_y = L->panel_y + L->panel_h + (int)(th * 0.30 + 0.5);
-    L->menu_y = label_y + th + (int)(th * 0.20 + 0.5);
-    L->footer_y = g_H - margin_y - th;
-    L->row_gap = (int)(th * 0.08 + 0.5);
-    if (L->row_gap < 2) L->row_gap = 2;
-    int footer_gap = (int)(th * 0.30 + 0.5);
-    int avail = L->footer_y - footer_gap - L->menu_y;
-    if (avail < th * 2) avail = th * 2;
-    L->row_h = th + (int)(th * 0.18 + 0.5);
-    if (nitems > 0) {
-        int needed = L->row_h * nitems + L->row_gap * (nitems - 1);
-        int min_h = th + (th >= 28 ? 6 : 4);
-        if (needed > avail) {
-            int fit = (avail - L->row_gap * (nitems - 1)) / nitems;
-            if (fit >= min_h)
-                L->row_h = fit;
-        } else {
-            /* 空间富余时适度拉高行距，让菜单在高分辨率上更均衡。
-             * Use spare height for airier rows on high-res screens. */
-            int fit = (avail - L->row_gap * (nitems - 1)) / nitems;
-            int cap = (int)(th * 1.5 + 0.5);
-            if (fit > cap) fit = cap;
-            if (fit > L->row_h)
-                L->row_h = fit;
+    L->content_w = col;
+    L->mx = (g_W - col) / 2;
+    L->title_th = (int)(th * 1.50 + 0.5);
+    L->body_h = th + (int)(th * 0.22 + 0.5);
+    L->title_y = safe_top;
+    L->ul_h = th * 0.16; if (L->ul_h < 4) L->ul_h = 4;
+    L->ul_w = (int)(th * 2.4 + 0.5);
+    L->ul_y = L->title_y + L->title_th + (int)(th * 0.22 + 0.5);
+    L->panel_pad = (int)(th * 0.50 + 0.5);
+    L->panel_y = L->ul_y + L->ul_h + (int)(th * 0.70 + 0.5);
+    int panel_lines = 0;
+    if (g_nstatus > 0) {
+        int inner = col - L->panel_pad * 2;
+        if (inner < th * 4) inner = th * 4;
+        for (int i = 0; i < g_nstatus; i++) {
+            char slines[8][MAX_TEXT_LINE];
+            int n = wrap_text(g_status[i], inner, th, slines, 8);
+            if (n < 1) n = 1;
+            panel_lines += n;
         }
     }
+    L->panel_h = panel_lines ? (L->panel_pad * 2 + panel_lines * L->body_h) : 0;
+    L->section_y = L->panel_y + L->panel_h + (int)(th * 0.42 + 0.5);
+    L->list_y = L->section_y + th + (int)(th * 0.34 + 0.5);
+    L->footer_y = g_H - safe_bottom - (int)(th * 0.62 + 0.5);
+
+    int h = g_H * 92 / 1000;
+    int min_h = th * 1.42; if (h < min_h) h = min_h;
+    int max_h = th * 2.65; if (h > max_h) h = max_h;
+    L->row_h = h;
+    L->row_gap = (int)(th * 0.42 + 0.5);
+    if (L->row_gap < 6) L->row_gap = 6;
+    int footer_gap = (int)(th * 0.75 + 0.5);
+    int avail = L->footer_y - footer_gap - L->list_y;
+    if (avail < th) avail = th;
     int rows = (avail + L->row_gap) / (L->row_h + L->row_gap);
     if (rows < 1) rows = 1;
     g_max_rows = rows;
@@ -618,20 +646,18 @@ static void draw_modal_card(const char *heading, const char *body,
                             int selected_btn, int danger)
 {
     int th = ui_body_font();
-    int cth = th;
-    int pad = (int)(th * 1.5 + 0.5);
+    int pad = (int)(th * 1.4 + 0.5);
     if (pad < 20) pad = 20;
-    int max_card = th * 40 + pad * 2;
-    int card_w = (int)(g_W * 0.76 + 0.5);
+    int max_card = th * 30 + pad * 2;
+    int card_w = (int)(g_W * 60 / 100);
     if (card_w > max_card) card_w = max_card;
     if (card_w > g_W - 32) card_w = g_W - 32;
-    if (card_w < 320) card_w = g_W - 24;
+    if (card_w < th * 10) card_w = g_W - th * 2;
     int inner = card_w - pad * 2;
     char lines[16][MAX_TEXT_LINE];
     int nl = wrap_text(body && *body ? body : "", inner, th, lines, 16);
-
-    int btn_h = th + (int)(th * 0.95 + 0.5);
-    int btn_gap = (int)(th * 0.7 + 0.5);
+    int btn_h = th + (int)(th * 0.90 + 0.5);
+    int btn_gap = (int)(th * 0.55 + 0.5);
     if (btn_gap < 10) btn_gap = 10;
     int label_w0 = text_width(btn0 ? btn0 : "", th);
     int label_w1 = (btn1 && *btn1) ? text_width(btn1, th) : 0;
@@ -639,57 +665,93 @@ static void draw_modal_card(const char *heading, const char *body,
     int btn_w = max_label_w + th * 2;
     if (btn_w < th * 5) btn_w = th * 5;
     int buttons_w = btn1 && *btn1 ? btn_w * 2 + btn_gap : btn_w;
-    int gap_s = (int)(th * 0.875 + 0.5);
-    int gap_m = (int)(th * 0.44 + 0.5);
-    int card_h = pad + cth + gap_s + 1 + gap_s + nl * (th + gap_m) +
+    int gap_s = (int)(th * 0.70 + 0.5);
+    int gap_m = (int)(th * 0.34 + 0.5);
+    int card_h = pad + th + gap_s + 1 + gap_s + nl * (th + gap_m) +
                  (nl > 0 ? gap_s : 0) + btn_h + pad;
-    int radius = th >= 28 ? 24 : 18;
-
+    int radius = (int)(th * 0.72 + 0.5);
+    if (radius < 16) radius = 16;
     int cx = (g_W - card_w) / 2;
     int cy = (g_H - card_h) / 2;
-    fill_round_rect(cx + 4, cy + 7, card_w, card_h, radius + 2,
-                    col_rgb(4, 7, 12));
-    fill_round_rect(cx - 1, cy - 1, card_w + 2, card_h + 2, radius + 1,
-                    col_rgb(47, 61, 82));
-    fill_round_rect(cx, cy, card_w, card_h, radius, col_rgb(25, 33, 46));
-    int accent_w = th * 2;
-    if (accent_w < 26) accent_w = 26;
-    fill_round_rect(cx + pad, cy + pad, accent_w, th >= 28 ? 5 : 4,
-                    th >= 28 ? 2 : 2, col_rgb(94, 234, 212));
 
-    draw_text(heading ? heading : "", cx + pad, cy + pad + gap_s, cth,
-              col_rgb(94, 234, 212));
-    int y = cy + pad + gap_s + cth + gap_s;
-    fill_rect(cx + pad, y, card_w - pad * 2, 1, col_rgb(51, 65, 85));
+    unsigned int c_card = col_rgb(26, 30, 42);
+    unsigned int c_border = col_rgb(42, 48, 66);
+    unsigned int c_focus = col_rgb(110, 162, 255);
+    unsigned int c_text = col_rgb(230, 237, 245);
+    unsigned int c_text2 = col_rgb(154, 166, 184);
+    unsigned int c_accent = col_rgb(77, 139, 255);
+    unsigned int c_accent2 = col_rgb(0, 229, 255);
+    unsigned int c_danger = col_rgb(255, 107, 107);
+    unsigned int c_elev = col_rgb(35, 40, 56);
+
+    /* selected glow / border */
+    fill_round_rect(cx - 3, cy - 3, card_w + 6, card_h + 6, radius + 3,
+                    col_rgb(24, 42, 76));
+    fill_round_rect(cx - 1, cy - 1, card_w + 2, card_h + 2, radius + 1,
+                    danger ? col_rgb(150, 58, 58) : c_focus);
+    fill_round_rect(cx, cy, card_w, card_h, radius, c_card);
+
+    draw_text_centered(heading ? heading : "", g_W / 2, cy + pad, th,
+                       danger ? c_danger : c_accent2);
+    int y = cy + pad + th + gap_s;
+    fill_rect(cx + pad, y, card_w - pad * 2, 1, c_border);
     y += gap_s;
     for (int i = 0; i < nl; i++) {
-        draw_text_clipped(lines[i], cx + pad, y, th, inner,
-                          col_rgb(226, 232, 240));
+        int tw = text_width(lines[i], th);
+        if (tw <= inner) draw_text_centered(lines[i], g_W / 2, y, th, c_text);
+        else draw_text_clipped(lines[i], cx + pad, y, th, inner, c_text);
         y += th + gap_m;
     }
-    if (nl > 0)
-        y += gap_s;
+    if (nl > 0) y += gap_s;
 
-    int bx = cx + card_w - pad - buttons_w;
+    int bx = cx + (card_w - buttons_w) / 2;
     int by = y;
-    for (int b = 0; b < (btn1 && *btn1 ? 2 : 1); b++) {
+    g_rr_nmodal_hit = 0;
+    int nbtn = (btn1 && *btn1) ? 2 : 1;
+    for (int b = 0; b < nbtn; b++) {
         const char *label = b == 0 ? btn0 : btn1;
         int x = bx + b * (btn_w + btn_gap);
-        int selected = btn1 && *btn1 ? (b == selected_btn) : 1;
-        int danger_btn = danger && selected && btn1 && *btn1 && b == 1;
-        unsigned int bg = selected
-            ? (danger_btn ? col_rgb(239, 68, 68) : col_rgb(94, 234, 212))
-            : col_rgb(40, 52, 69);
-        unsigned int fg = selected
-            ? (danger_btn ? col_rgb(254, 242, 242) : col_rgb(10, 20, 24))
-            : col_rgb(203, 213, 225);
+        int selected = (nbtn == 1) ? 1 : (b == selected_btn);
+        int danger_btn = danger && selected && b == 1;
+        unsigned int bg = selected ? (danger_btn ? c_danger : c_accent) : c_elev;
+        unsigned int fg = selected ? col_rgb(255, 255, 255) : col_rgb(203, 213, 225);
+        if (g_rr_nmodal_hit < 4) {
+            g_rr_modal_hit[g_rr_nmodal_hit].x = x;
+            g_rr_modal_hit[g_rr_nmodal_hit].y = by;
+            g_rr_modal_hit[g_rr_nmodal_hit].w = btn_w;
+            g_rr_modal_hit[g_rr_nmodal_hit].h = btn_h;
+            g_rr_modal_hit[g_rr_nmodal_hit].btn = b;
+            g_rr_nmodal_hit++;
+        }
         if (!selected)
             fill_round_rect(x - 1, by - 1, btn_w + 2, btn_h + 2, btn_h / 2 + 1,
-                            col_rgb(65, 82, 105));
+                            c_border);
         fill_round_rect(x, by, btn_w, btn_h, btn_h / 2, bg);
         draw_text_centered(label ? label : "", x + btn_w / 2,
                            by + (btn_h - th) / 2, th, fg);
     }
+    (void)c_text2;
+}
+
+/* 恢复菜单行右侧的小徽标，对应 picker 每行右侧的 Wayland/X11 badge。 */
+static void item_badge(const char *id, char *text, size_t n, int *kind)
+{
+    *kind = 0;
+    if (!strcmp(id, "delete_other_slot")) { snprintf(text, n, "%s", ui_t("危险", "DANGER")); *kind = 2; }
+    else if (!strcmp(id, "continue")) { snprintf(text, n, "%s", ui_t("启动", "BOOT")); *kind = 1; }
+    else if (!strcmp(id, "slot")) { snprintf(text, n, "%s", ui_t("槽位", "SLOT")); *kind = 1; }
+    else if (!strcmp(id, "rollback")) { snprintf(text, n, "%s", ui_t("回退", "ROLL")); *kind = 3; }
+    else if (!strcmp(id, "offline")) { snprintf(text, n, "%s", ui_t("离线", "SCAN")); *kind = 1; }
+    else if (!strcmp(id, "reset_overlay")) { snprintf(text, n, "%s", ui_t("重置", "RESET")); *kind = 3; }
+    else if (!strcmp(id, "clear_pending")) { snprintf(text, n, "%s", ui_t("状态", "STATE")); *kind = 0; }
+    else if (!strcmp(id, "logs")) { snprintf(text, n, "%s", ui_t("日志", "LOG")); *kind = 0; }
+    else if (!strcmp(id, "shell")) { snprintf(text, n, "%s", ui_t("终端", "SHELL")); *kind = 0; }
+    else if (!strcmp(id, "language")) { snprintf(text, n, "%s", ui_t("语言", "LANG")); *kind = 0; }
+    else if (!strcmp(id, "reboot")) { snprintf(text, n, "%s", ui_t("重启", "REBOOT")); *kind = 3; }
+    else if (!strcmp(id, "poweroff")) { snprintf(text, n, "%s", ui_t("关机", "OFF")); *kind = 2; }
+    else if (!strcmp(id, "continue_boot")) { snprintf(text, n, "%s", ui_t("启动", "BOOT")); *kind = 1; }
+    else if (!strcmp(id, "stay_recovery")) { snprintf(text, n, "%s", ui_t("返回", "BACK")); *kind = 0; }
+    else snprintf(text, n, "%s", ui_t("操作", "ACTION"));
 }
 
 static void draw_frame(void)
@@ -699,119 +761,173 @@ static void draw_frame(void)
     clamp_scroll();
     draw_background();
 
-    unsigned int c_text = col_rgb(236, 242, 248);
-    unsigned int c_muted = col_rgb(143, 160, 181);
-    unsigned int c_accent = col_rgb(94, 234, 212);
-    unsigned int c_panel = col_rgb(24, 32, 45);
-    unsigned int c_sel = col_rgb(30, 55, 61);
-    unsigned int c_line = col_rgb(45, 58, 77);
+    unsigned int c_text = col_rgb(230, 237, 245);
+    unsigned int c_text2 = col_rgb(154, 166, 184);
+    unsigned int c_text3 = col_rgb(100, 116, 139);
+    unsigned int c_accent = col_rgb(77, 139, 255);
+    unsigned int c_accent2 = col_rgb(0, 229, 255);
+    unsigned int c_card = col_rgb(26, 30, 42);
+    unsigned int c_surface = col_rgb(18, 21, 31);
+    unsigned int c_elev = col_rgb(35, 40, 56);
+    unsigned int c_border = col_rgb(42, 48, 66);
+    unsigned int c_focus = col_rgb(110, 162, 255);
+    unsigned int c_warn = col_rgb(255, 184, 76);
+    unsigned int c_danger = col_rgb(255, 107, 107);
 
-    /* 页眉 / Header. */
-    draw_text(g_title, L.mx, L.my, L.title_th, c_text);
-    const char *tag = ui_t("系统恢复", "RECOVERY");
-    int tag_w = text_width(tag, L.th);
-    draw_text(tag, L.mx + L.content_w - tag_w,
-              L.my + (L.title_th - L.th) / 2, L.th, c_accent);
+    int th = L.th;
+    /* 居中标题 + accent 下划线（picker 风格）。 */
+    draw_text_centered(g_title, g_W / 2, L.title_y, L.title_th, c_text);
+    int ul_x = (g_W - L.ul_w) / 2;
+    fill_round_rect(ul_x, L.ul_y, L.ul_w, L.ul_h, L.ul_h / 2, c_accent);
 
-    /* 状态卡片 / Status card. */
-    int radius = L.th >= 28 ? 20 : 14;
-    fill_round_rect(L.mx - 1, L.panel_y - 1, L.content_w + 2,
-                    L.panel_h + 2, radius + 1, col_rgb(43, 56, 75));
-    fill_round_rect(L.mx, L.panel_y, L.content_w, L.panel_h, radius, c_panel);
-    int bar_w = L.th / 4;
-    if (bar_w < 3) bar_w = 3;
-    fill_round_rect(L.mx + L.panel_pad, L.panel_y + L.panel_pad,
-                    bar_w, L.panel_h - L.panel_pad * 2,
-                    bar_w / 2, c_accent);
-    int sy = L.panel_y + L.panel_pad;
-    int sx = L.mx + L.panel_pad + 18;
-    int maxw = L.content_w - L.panel_pad * 2 - 18;
-    int key_col = L.th * 4 + 24;
-    for (int i = 0; i < g_nstatus; i++) {
-        const char *line = g_status[i];
-        const char *colon = strchr(line, ':');
-        if (colon) {
-            char key[128];
-            int klen = (int)(colon - line);
-            if (klen >= (int)sizeof(key)) klen = (int)sizeof(key) - 1;
-            memcpy(key, line, (size_t)klen);
-            key[klen] = '\0';
-            draw_text_clipped(key, sx, sy, L.th, key_col - 14, c_muted);
-            const char *val = colon + 1;
-            while (*val == ' ') val++;
-            draw_text_clipped(val, sx + key_col, sy, L.th,
-                              maxw - key_col, c_text);
-        } else {
-            draw_text_clipped(line, sx, sy, L.th, maxw, c_text);
+    /* 居中运行状态摘要卡片。 */
+    if (g_nstatus > 0) {
+        int radius = (int)(th * 0.55 + 0.5);
+        if (radius < 14) radius = 14;
+        fill_round_rect(L.mx - 1, L.panel_y - 1, L.content_w + 2,
+                        L.panel_h + 2, radius + 1, c_border);
+        fill_round_rect(L.mx, L.panel_y, L.content_w, L.panel_h, radius, c_surface);
+        int sy = L.panel_y + L.panel_pad;
+        int inner = L.content_w - L.panel_pad * 2;
+        if (inner < th * 4) inner = th * 4;
+        for (int i = 0; i < g_nstatus; i++) {
+            unsigned int col = c_text2;
+            if (strstr(g_status[i], ui_t("原因", "reason")) ||
+                strstr(g_status[i], "失败") || strstr(g_status[i], "failed"))
+                col = c_warn;
+            char slines[8][MAX_TEXT_LINE];
+            int n = wrap_text(g_status[i], inner, th, slines, 8);
+            if (n < 1) {
+                snprintf(slines[0], sizeof(slines[0]), "%s", g_status[i]);
+                n = 1;
+            }
+            for (int j = 0; j < n; j++) {
+                draw_text_centered(slines[j], g_W / 2, sy, th, col);
+                sy += L.body_h;
+            }
         }
-        sy += L.body_h;
     }
 
-    /* 选项标题 / Section label. */
-    int label_y = L.panel_y + L.panel_h + (int)(L.th * 0.30 + 0.5);
-    const char *section = ui_t("可用操作", "AVAILABLE ACTIONS");
-    draw_text(section, L.mx + 2, label_y, L.th, c_muted);
-    int line_x0 = L.mx + 2 + text_width(section, L.th) + 14;
-    int line_x1 = L.mx + L.content_w - 2;
-    if (g_nitems > g_max_rows) {
-        char pos[32];
-        snprintf(pos, sizeof(pos), "%d-%d / %d", g_top + 1,
-                 g_top + g_max_rows < g_nitems ? g_top + g_max_rows : g_nitems,
-                 g_nitems);
-        int pw = text_width(pos, L.th);
-        draw_text(pos, L.mx + L.content_w - pw, label_y, L.th, c_muted);
-        line_x1 -= pw + 14;
+    /* 居中分区标题，类似 picker 的 tab 区域。 */
+    if (g_nitems > 0) {
+        const char *section = ui_t("可用操作", "AVAILABLE ACTIONS");
+        draw_text_centered(section, g_W / 2, L.section_y, th, c_text3);
+        int sw = text_width(section, th);
+        int lw = th * 1.6;
+        int gap = th * 0.55;
+        int ly = L.section_y + th / 2;
+        if (L.mx + sw / 2 + gap + lw < g_W)
+            fill_rect(g_W / 2 - sw / 2 - gap - lw, ly, lw, 1, c_border);
+        fill_rect(g_W / 2 + sw / 2 + gap, ly, lw, 1, c_border);
     }
-    if (line_x1 > line_x0)
-        fill_rect(line_x0, label_y + L.th / 2, line_x1 - line_x0, 1, c_line);
 
-    /* 菜单项 / Menu rows. */
-    clamp_scroll();
+    /* picker 风格卡片行。 */
     int row_w = L.content_w;
-    int y = L.menu_y;
+    int radius = (int)(th * 0.70 + 0.5);
+    if (radius < 16) radius = 16;
+    int y = L.list_y;
     int shown = 0;
-    int row_radius = L.th >= 28 ? 14 : 10;
-    int row_text_x = (int)(L.th * 1.5 + 0.5);
-    if (row_text_x < 20) row_text_x = 20;
+    g_rr_nrow_hit = 0;
+    int scrollbar_w = th * 0.18;
+    if (scrollbar_w < 4) scrollbar_w = 4;
     for (int i = g_top; i < g_nitems && shown < g_max_rows; i++) {
         int selected = (i == g_sel);
         int is_red = g_items[i].red;
-        unsigned int row_accent = is_red ? col_rgb(248, 113, 113) : c_accent;
-        unsigned int row_sel = is_red ? col_rgb(66, 28, 34) : c_sel;
-        if (selected) {
-            fill_round_rect(L.mx - 1, y - 1, row_w + 2, L.row_h + 2,
-                            row_radius + 1,
-                            is_red ? col_rgb(153, 27, 27) : col_rgb(45, 78, 84));
-            fill_round_rect(L.mx, y, row_w, L.row_h, row_radius, row_sel);
-            int bar_h = L.row_h - 14;
-            if (bar_h < 4) bar_h = 4;
-            int bar_x = L.mx + (int)(L.th * 0.375 + 0.5);
-            fill_round_rect(bar_x, y + (L.row_h - bar_h) / 2,
-                            bar_w, bar_h, bar_w / 2, row_accent);
+        if (g_rr_nrow_hit < 32) {
+            g_rr_row_hit[g_rr_nrow_hit].x = L.mx;
+            g_rr_row_hit[g_rr_nrow_hit].y = y;
+            g_rr_row_hit[g_rr_nrow_hit].w = row_w;
+            g_rr_row_hit[g_rr_nrow_hit].h = L.row_h;
+            g_rr_row_hit[g_rr_nrow_hit].item = i;
+            g_rr_nrow_hit++;
         }
-        int ty = y + (L.row_h - L.th) / 2;
-        unsigned int row_fg;
-        if (is_red)
-            row_fg = selected ? col_rgb(254, 202, 202) : col_rgb(248, 113, 113);
+        if (selected) {
+            /* 蓝色外发光 + 3px focus 边框，参考 picker 选中行。 */
+            fill_round_rect(L.mx - 4, y - 4, row_w + 8, L.row_h + 8,
+                            radius + 4, col_rgb(23, 41, 74));
+            fill_round_rect(L.mx - 1, y - 1, row_w + 2, L.row_h + 2,
+                            radius + 1, is_red ? col_rgb(180, 76, 76) : c_focus);
+            fill_round_rect(L.mx + 2, y + 2, row_w - 4, L.row_h - 4,
+                            radius - 2, is_red ? col_rgb(48, 28, 36) : c_elev);
+        } else {
+            fill_round_rect(L.mx, y, row_w, L.row_h, radius,
+                            is_red ? col_rgb(34, 24, 30) : c_card);
+            /* 1px 内描边 */
+            fill_round_rect(L.mx, y, row_w, L.row_h, radius, c_border);
+            fill_round_rect(L.mx + 1, y + 1, row_w - 2, L.row_h - 2,
+                            radius - 1, is_red ? col_rgb(34, 24, 30) : c_card);
+        }
+
+        char badge[32];
+        int bkind = 0;
+        item_badge(g_items[i].id, badge, sizeof(badge), &bkind);
+        int bfont = (int)(th * 0.62 + 0.5);
+        if (bfont < 14) bfont = 14;
+        int btw = text_width(badge, bfont);
+        int bpad_h = (int)(th * 0.34 + 0.5);
+        int bh = bfont + (int)(th * 0.26 + 0.5);
+        int bw = btw + bpad_h * 2;
+        int bx = L.mx + row_w - (int)(th * 0.62) - bw;
+        int by = y + (L.row_h - bh) / 2;
+        unsigned int bfg = c_text2;
+        if (bkind == 1) bfg = c_accent2;
+        else if (bkind == 2) bfg = c_danger;
+        else if (bkind == 3) bfg = c_warn;
+        fill_round_rect(bx, by, bw, bh, bh / 2, selected ? c_surface : c_elev);
+        draw_text_centered(badge, bx + bw / 2, by + (bh - bfont) / 2, bfont, bfg);
+
+        /* 标签在左侧区域居中（picker 行内居中 name 布局）。 */
+        int label_x = L.mx + (int)(th * 0.65);
+        int label_w = bx - label_x - (int)(th * 0.75);
+        if (label_w < th * 4) label_w = th * 4;
+        unsigned int row_fg = selected ? c_text :
+                              (is_red ? col_rgb(245, 150, 150) : c_text2);
+        const char *label = g_items[i].label;
+        int lw = text_width(label, th);
+        int ty = y + (L.row_h - th) / 2;
+        if (lw <= label_w)
+            draw_text_clipped(label, label_x + (label_w - lw) / 2, ty, th,
+                              label_w, row_fg);
         else
-            row_fg = selected ? c_text : col_rgb(203, 213, 225);
-        draw_text_clipped(g_items[i].label, L.mx + row_text_x, ty, L.th,
-                          row_w - row_text_x * 2 - L.th, row_fg);
-        if (selected)
-            draw_text(">", L.mx + row_w - L.th - 12, ty, L.th, row_accent);
+            draw_text_clipped(label, label_x, ty, th, label_w, row_fg);
+
         y += L.row_h + L.row_gap;
         shown++;
     }
     if (shown == 0 && g_nitems > 0) {
-        draw_text_clipped(g_items[g_sel].label, L.mx + row_text_x, L.menu_y,
-                          L.th, row_w - row_text_x * 2, c_text);
+        draw_text_centered(g_items[g_sel].label, g_W / 2, L.list_y,
+                           th, c_text);
     }
 
-    /* 页脚操作提示 / Footer hint. */
-    draw_text_clipped(g_hint, L.mx + 2, L.footer_y, L.th,
-                      L.content_w - 4, c_muted);
+    /* picker 风格滚动条 */
+    if (g_nitems > g_max_rows && g_max_rows > 0) {
+        int track_x = L.mx + L.content_w + (int)(th * 0.55);
+        int track_y = L.list_y;
+        int track_h = g_max_rows * (L.row_h + L.row_gap) - L.row_gap;
+        if (track_h > L.row_h) track_h = L.row_h;
+        if (track_x + (int)scrollbar_w < g_W) {
+            fill_round_rect(track_x, track_y, scrollbar_w, track_h,
+                            scrollbar_w / 2, c_border);
+            int thumb_h = track_h * g_max_rows / g_nitems;
+            if (thumb_h < th / 2) thumb_h = th / 2;
+            int max_top = g_nitems - g_max_rows;
+            int thumb_y = track_y;
+            if (max_top > 0) thumb_y += (track_h - thumb_h) * g_top / max_top;
+            fill_round_rect(track_x, thumb_y, scrollbar_w, thumb_h,
+                            scrollbar_w / 2, c_accent2);
+        }
+    }
 
-    /* 模态层 / Modal overlay. */
+    /* 居中底部提示 */
+    int fth = (int)(th * 0.68 + 0.5);
+    if (fth < 16) fth = 16;
+    int fw = text_width(g_hint, fth);
+    if (fw <= g_W - th * 2)
+        draw_text_centered(g_hint, g_W / 2, L.footer_y, fth, c_text3);
+    else
+        draw_text_clipped(g_hint, th, L.footer_y, fth, g_W - th * 2, c_text3);
+
+    /* 模态层 */
     if (g_modal == 1) {
         dim_screen(150);
         if (g_nnotice > 0) {
@@ -820,10 +936,8 @@ static void draw_frame(void)
             size_t used = 0;
             for (int i = 0; i < g_nnotice; i++) {
                 size_t l = strlen(g_notice[i]);
-                if (used + l + 2 >= sizeof(body))
-                    break;
-                if (i > 0)
-                    body[used++] = '\n';
+                if (used + l + 2 >= sizeof(body)) break;
+                if (i > 0) body[used++] = '\n';
                 memcpy(body + used, g_notice[i], l);
                 used += l;
                 body[used] = '\0';
@@ -848,6 +962,7 @@ static void draw_frame(void)
                         ui_t("取消", "Cancel"), ui_t("确认删除", "Delete"),
                         g_modal_sel, 1);
     }
+    (void)c_accent2;
 }
 
 static void flush_fb(void)
@@ -1435,11 +1550,11 @@ static int run_progress(const char *progress_file)
         if (percent < 0) percent = 0;
         if (percent > 100) percent = 100;
         draw_background();
-        unsigned int c_text = col_rgb(236, 242, 248);
-        unsigned int c_muted = col_rgb(143, 160, 181);
-        unsigned int c_accent = col_rgb(94, 234, 212);
-        unsigned int c_panel = col_rgb(24, 32, 45);
-        unsigned int c_err = col_rgb(255, 120, 120);
+        unsigned int c_text = col_rgb(230, 237, 245);
+        unsigned int c_muted = col_rgb(154, 166, 184);
+        unsigned int c_accent = col_rgb(77, 139, 255);
+        unsigned int c_panel = col_rgb(26, 30, 42);
+        unsigned int c_err = col_rgb(255, 107, 107);
         int th = ui_body_font();
         int title_th = th + 12;
         if (title_th > 52) title_th = 52;
@@ -1454,14 +1569,14 @@ static int run_progress(const char *progress_file)
         int cwid = cw;
         int panel_h = th * 10;
         fill_round_rect(mx - 1, y - 1, cwid + 2, panel_h + 2, 18,
-                        col_rgb(43, 56, 75));
+                        col_rgb(42, 48, 66));
         fill_round_rect(mx, y, cwid, panel_h, 17, c_panel);
         int pad = th;
         int bar_x = mx + pad;
         int bar_y = y + pad + th;
         int bar_w = cwid - pad * 2;
         int bar_h = th < 24 ? 24 : th;
-        fill_round_rect(bar_x, bar_y, bar_w, bar_h, bar_h / 2, col_rgb(45, 58, 77));
+        fill_round_rect(bar_x, bar_y, bar_w, bar_h, bar_h / 2, col_rgb(42, 48, 66));
         int fill_w = bar_w * percent / 100;
         if (fill_w > 0) {
             if (fill_w < bar_h) fill_w = bar_h;
@@ -1564,6 +1679,8 @@ static int check_key(int scan_ms, int hold_ms, const int *codes, int ncodes)
     return 1;
 }
 
+#include "armdeck-recovery-run.h"
+
 int main(int argc, char **argv)
 {
     if (argc >= 2 && !strcmp(argv[1], "--check-key")) {
@@ -1585,10 +1702,16 @@ int main(int argc, char **argv)
     const char *spec = "/tmp/recovery.spec";
     const char *choice = "/tmp/recovery-choice";
     const char *progress_file = NULL;
+    const char *run_reason = NULL;
+    int run_mode = 0;
     g_rotate = 1;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--rotate") && i + 1 < argc) {
             g_rotate = atoi(argv[++i]);
+        } else if (!strcmp(argv[i], "--run")) {
+            run_mode = 1;
+        } else if (!strcmp(argv[i], "--reason") && i + 1 < argc) {
+            run_reason = argv[++i];
         } else if (!strcmp(argv[i], "--spec") && i + 1 < argc) {
             spec = argv[++i];
         } else if (!strcmp(argv[i], "--choice") && i + 1 < argc) {
@@ -1598,12 +1721,15 @@ int main(int argc, char **argv)
         } else if (!strcmp(argv[i], "--help")) {
             printf("usage: %s --rotate N --spec FILE --choice FILE\n", argv[0]);
             printf("       %s --rotate N --progress-file FILE\n", argv[0]);
+            printf("       %s --run --rotate N [--reason TEXT]\n", argv[0]);
             printf("       %s --check-key SCAN_MS HOLD_MS CODE [CODE...]\n", argv[0]);
             return 0;
         }
     }
     if (g_rotate < 0 || g_rotate > 3)
         g_rotate = 1;
+    if (run_mode)
+        return rr_run_main(run_reason ? run_reason : "user request", g_rotate);
     if (progress_file)
         return run_progress(progress_file);
     return run_ui(spec, choice);

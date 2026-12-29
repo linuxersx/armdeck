@@ -1,0 +1,7 @@
+# ArmDeck AYANEO 掌机按键映射：将 AYANEO DEVICE 的扫描码 70068 / 70069
+# 分别映射为音量加 / 音量减。
+# ArmDeck AYANEO handheld key mapping: map AYANEO DEVICE scancodes 70068 / 70069
+# to volume up / volume down.
+evdev:name:AYANEO DEVICE*
+ KEYBOARD_KEY_70068=volumeup
+ KEYBOARD_KEY_70069=volumedown

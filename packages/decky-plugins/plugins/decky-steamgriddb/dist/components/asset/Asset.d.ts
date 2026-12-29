@@ -15,6 +15,7 @@ export interface AssetProps extends FooterLegendProps, Omit<FocusableProps, 'chi
     humor?: boolean;
     epilepsy?: boolean;
     onImgError?: React.ReactEventHandler<HTMLImageElement>;
+    onImgLoad?: React.ReactEventHandler<HTMLImageElement>;
 }
 declare const Asset: FC<AssetProps>;
 export default Asset;

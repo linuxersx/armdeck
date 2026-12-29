@@ -51,6 +51,7 @@ LOG_FILE=""
 VERIFY_SHA=1
 RESUME=0
 ALLOW_REMOVABLE=0
+ANDROID_DATA_MODE=""  # keep|wipe；检测到 Android 时安装必须显式选择
 
 # 安装期个性化（留空 = 保持镜像默认，不写任何 overlay 文件）
 OPT_LOCALE=""
@@ -67,6 +68,21 @@ USR_NUM=""
 ESP_NUM=""
 SYS_NUM=""
 DATA_NUM=""
+
+# Android 检测/清理状态（prepare_target 填充）
+ANDROID_PRESENT=0
+ANDROID_LINUX_INSTALLED=0
+REUSE_EXISTING=0
+EXISTING_ESP_DEV=""
+EXISTING_DATA_DEV=""
+EXISTING_ESP_NUM=""
+EXISTING_DATA_NUM=""
+FOREIGN_TAIL_NUMS=""
+FOREIGN_TAIL_DESC=""
+ANDROID_USERDATA_FSTYPE=""
+ANDROID_METADATA_CANDIDATES=""
+ANDROID_METADATA_DEV=""
+ANDROID_METADATA_FS=""
 
 WORKDIR=""
 MOUNTS=()
@@ -570,9 +586,44 @@ SD_ESP_MNT=""
 SD_SYS_MNT=""
 SD_DATA_MNT=""
 SYSTEM_IMAGE_RESOLVED=""
+SYSTEM_SLOT_RESOLVED=""
 BOOT_SOURCE_RESOLVED=""
 SYSTEM_IMAGE_BYTES=0
 BOOT_FILES_BYTES=0
+
+resolve_sd_system_image() {
+    if [ -n "$SYSTEM_IMAGE" ]; then
+        SYSTEM_IMAGE_RESOLVED="$SYSTEM_IMAGE"
+        SYSTEM_SLOT_RESOLVED=""
+        return 0
+    fi
+
+    # 优先使用 SD ESP armdeck-state/slot 记录的当前正常启动槽位；
+    # 若该槽镜像缺失/不可用，再回退到另一个槽位。
+    local state_slot="" slot candidate order
+    if [ -r "$SD_ESP_MNT/armdeck-state/slot" ]; then
+        state_slot=$(tr -d ' \t\r\n' < "$SD_ESP_MNT/armdeck-state/slot" 2>/dev/null | head -c 8 || true)
+        case "$state_slot" in A|B) ;; *) state_slot="" ;; esac
+    fi
+
+    if [ "$state_slot" = "B" ]; then order="B A"; else order="A B"; fi
+    for slot in $order; do
+        candidate="$SD_DATA_MNT/system/ARMDECKSYS.$slot"
+        if [ -f "$candidate" ]; then
+            SYSTEM_IMAGE_RESOLVED="$candidate"
+            SYSTEM_SLOT_RESOLVED="$slot"
+            if [ -n "$state_slot" ] && [ "$slot" != "$state_slot" ]; then
+                log "警告：当前启动槽位 $state_slot 的 ARMDECKSYS 不可用，回退到槽位 $slot"
+            elif [ -n "$state_slot" ]; then
+                log "源系统槽位: $slot（SD ESP armdeck-state/slot）"
+            else
+                log "SD ESP 未记录有效槽位，使用槽位 $slot"
+            fi
+            return 0
+        fi
+    done
+    die 3 "SD 的 ARMDECK 分区里找不到 system/ARMDECKSYS.A/B"
+}
 
 prepare_sd_source() {
     SD_DISK=$(detect_sd || true)
@@ -595,15 +646,7 @@ prepare_sd_source() {
     # p1 ESP + p2 btrfs ARMDECK（rootfs 在 system/ARMDECKSYS.A/B）
     do_mount "$SD_DATA" "$SD_DATA_MNT" -t btrfs -o ro,subvolid=5
     SD_SYS_MNT="$SD_DATA_MNT"
-    if [ -n "$SYSTEM_IMAGE" ]; then
-        SYSTEM_IMAGE_RESOLVED="$SYSTEM_IMAGE"
-    elif [ -f "$SD_DATA_MNT/system/ARMDECKSYS.A" ]; then
-        SYSTEM_IMAGE_RESOLVED="$SD_DATA_MNT/system/ARMDECKSYS.A"
-    elif [ -f "$SD_DATA_MNT/system/ARMDECKSYS.B" ]; then
-        SYSTEM_IMAGE_RESOLVED="$SD_DATA_MNT/system/ARMDECKSYS.B"
-    else
-        die 3 "SD 的 ARMDECK 分区里找不到 system/ARMDECKSYS.A/B"
-    fi
+    resolve_sd_system_image
 
     BOOT_SOURCE_RESOLVED=${BOOT_SOURCE:-"$SD_ESP_MNT/ARMDECK"}
     [ -f "$BOOT_SOURCE_RESOLVED/Image.gz" ] ||
@@ -709,22 +752,136 @@ prepare_target() {
         fi
     fi
 
-    # userdata 之后除 flashinfo / 已装的 ARMDECK* 外不允许有别的分区，
-    # 否则会静默占用别人的空间。
+    # 收集 userdata 之后、TAIL_END 之前的旧分区：
+    #   - 如果是我们自己的 ArmDeck 结构，则复用分区，不缩 userdata
+    #   - 否则按正常流程删除并在该空间重建 ArmDeck 分区
+    P49_END=$(( P49_START + P49_SIZE - 1 ))
+    FOREIGN_TAIL_NUMS=""
+    FOREIGN_TAIL_DESC=""
+    local pnum
     for p in $(part_nodes "$TARGET"); do
         nm=$(part_name_of "/dev/${p##*/}" || true)
         start=$(cat "$p/start" 2>/dev/null || true)
         [ -n "$start" ] || continue
-        [ "$start" -ge "$((P49_START + P49_SIZE))" ] || continue
+        [ "$start" -ge "$((P49_END + 1))" ] || continue
+        [ "$start" -le "$TAIL_END" ] || continue
+        pnum=$(cat "$p/partition" 2>/dev/null || true)
+        [ -n "$pnum" ] || continue
+        # 保留区不参与重建
         case "$nm" in
-            ARMDECK*|ESP|flashinfo) continue ;;
+            flashinfo|sgpt) continue ;;
         esac
-        blockers+=" ${nm:-unknown}(p$(cat "$p/partition" 2>/dev/null))"
+        FOREIGN_TAIL_NUMS="${FOREIGN_TAIL_NUMS:+$FOREIGN_TAIL_NUMS }$pnum"
+        FOREIGN_TAIL_DESC="${FOREIGN_TAIL_DESC} ${nm:-unknown}(p$pnum)"
     done
-    [ -z "$blockers" ] ||
-        die 3 "userdata 之后还有分区，无法安全占用尾部空间:$blockers"
 
     ensure_not_mounted "$P49"
+    detect_android_target
+    detect_existing_armdeck
+}
+
+# 检测目标盘上的 Android 布局；探测只读元数据，不改变磁盘。
+detect_android_target() {
+    local n p
+    ANDROID_PRESENT=0
+    ANDROID_LINUX_INSTALLED=0
+    ANDROID_USERDATA_FSTYPE=""
+    ANDROID_METADATA_CANDIDATES=""
+    [ -n "${P49:-}" ] || return 0
+
+    # 真实 Android 盘会有 super / boot_a / system 等标志分区；
+    # 仅含 userdata+flashinfo 的 loop 测试盘不视为 Android。
+    for n in super boot_a boot_b boot system system_a system_b \
+             vendor_a vendor_b md_udc metadata vbmeta vbmeta_a \
+             vbmeta_system_a vbmeta_vendor_a init_boot_a vendor_boot_a; do
+        if part_by_name "$n" "$TARGET" >/dev/null 2>&1; then
+            ANDROID_PRESENT=1
+            break
+        fi
+    done
+
+    ANDROID_USERDATA_FSTYPE=$(blkid -o value -s TYPE "$P49" 2>/dev/null || true)
+    for n in md_udc metadata; do
+        p=$(part_by_name "$n" "$TARGET" || true)
+        [ -n "$p" ] || continue
+        case " $ANDROID_METADATA_CANDIDATES " in
+            *" $p "*) ;;
+            *) ANDROID_METADATA_CANDIDATES="${ANDROID_METADATA_CANDIDATES:+$ANDROID_METADATA_CANDIDATES }$p" ;;
+        esac
+    done
+    if part_by_name ARMDECK "$TARGET" >/dev/null 2>&1 ||
+       part_by_any "$TARGET" ESP >/dev/null 2>&1; then
+        ANDROID_LINUX_INSTALLED=1
+    fi
+}
+
+# 检查 userdata 后的分区是否恰好是当前 ArmDeck 结构（ESP + ARMDECK），
+# 且挂载后的目录/子卷/启动文件符合 ArmDeck 布局。
+detect_existing_armdeck() {
+    REUSE_EXISTING=0
+    EXISTING_ESP_DEV=""; EXISTING_DATA_DEV=""
+    EXISTING_ESP_NUM=""; EXISTING_DATA_NUM=""
+    [ -n "${P49:-}" ] || return 0
+
+    local esp_num="" data_num="" other=0 b num nm
+    for b in $(part_nodes "$TARGET"); do
+        num=$(cat "$b/partition" 2>/dev/null || true)
+        [ -n "$num" ] || continue
+        nm=$(part_name_of "/dev/${b##*/}" || true)
+        case " $FOREIGN_TAIL_NUMS " in
+            *" $num "*) ;;
+            *) continue ;;
+        esac
+        case "$nm" in
+            ESP) [ -z "$esp_num" ] && esp_num=$num || other=1 ;;
+            ARMDECK) [ -z "$data_num" ] && data_num=$num || other=1 ;;
+            *) other=1 ;;
+        esac
+    done
+    [ "$other" = 0 ] && [ -n "$esp_num" ] && [ -n "$data_num" ] || return 0
+    # 必须正好两个分区（ESP + ARMDECK），避免误判旧布局
+    [ "$(printf '%s\n' $FOREIGN_TAIL_NUMS | sort -n | tr '\n' ' ')" = \
+      "$(printf '%s\n' "$esp_num" "$data_num" | sort -n | tr '\n' ' ')" ] || return 0
+
+    local esp_dev data_dev mnt="$WORKDIR/reuse-probe" fs
+    esp_dev=$(part_path "$TARGET" "$esp_num")
+    data_dev=$(part_path "$TARGET" "$data_num")
+    fs=$(blkid -o value -s TYPE "$esp_dev" 2>/dev/null || true)
+    [ "$fs" = vfat ] || return 0
+    fs=$(blkid -o value -s TYPE "$data_dev" 2>/dev/null || true)
+    [ "$fs" = btrfs ] || return 0
+
+    mkdir -p "$mnt/esp" "$mnt/data" || return 0
+    umount "$mnt/esp" 2>/dev/null || true
+    umount "$mnt/data" 2>/dev/null || true
+    if ! mount -t vfat -o ro "$esp_dev" "$mnt/esp" 2>/dev/null; then
+        return 0
+    fi
+    if [ ! -f "$mnt/esp/ARMDECK/Image.gz" ] || [ ! -f "$mnt/esp/ARMDECK/initramfs.gz" ] || [ ! -f "$mnt/esp/ARMDECK/dtbs.img" ]; then
+        umount "$mnt/esp" 2>/dev/null || true
+        return 0
+    fi
+    umount "$mnt/esp" 2>/dev/null || true
+
+    if ! mount -t btrfs -o ro "$data_dev" "$mnt/data" 2>/dev/null; then
+        return 0
+    fi
+    if [ ! -d "$mnt/data/@home" ] || [ ! -d "$mnt/data/@var" ] ||
+       [ ! -d "$mnt/data/@overlayA" ] || [ ! -d "$mnt/data/@overlayB" ] ||
+       { [ ! -f "$mnt/data/system/ARMDECKSYS.A" ] && [ ! -f "$mnt/data/system/ARMDECKSYS.B" ]; }; then
+        umount "$mnt/data" 2>/dev/null || true
+        return 0
+    fi
+    umount "$mnt/data" 2>/dev/null || true
+
+    REUSE_EXISTING=1
+    EXISTING_ESP_NUM="$esp_num"
+    EXISTING_DATA_NUM="$data_num"
+    EXISTING_ESP_DEV="$esp_dev"
+    EXISTING_DATA_DEV="$data_dev"
+    FOREIGN_TAIL_NUMS=""
+    FOREIGN_TAIL_DESC=""
+    log "检测到已有 ArmDeck 结构: ESP=$esp_dev ARMDECK=$data_dev（复用现有分区，不缩小 userdata）"
 }
 
 compute_constraints() {
@@ -824,11 +981,19 @@ cmd_probe() {
         printf '"userdata":{"path":"%s","start":%s,"sectors":%s},' \
             "$(json_escape "$P49")" "$P49_START" "$P49_SIZE"
         printf '"installed":%s,' "$installed"
+        printf '"reuse_existing":%s,' "$([ "$REUSE_EXISTING" = 1 ] && echo true || echo false)"
+        printf '"android":{"present":%s,"linux_installed":%s,"userdata":"%s","userdata_bytes":%s,"userdata_fstype":"%s","metadata_candidates":"%s"},' \
+            "$([ "$ANDROID_PRESENT" = 1 ] && echo true || echo false)" \
+            "$([ "$ANDROID_LINUX_INSTALLED" = 1 ] && echo true || echo false)" \
+            "$(json_escape "$P49")" "$(( P49_SIZE * 512 ))" \
+            "$(json_escape "$ANDROID_USERDATA_FSTYPE")" \
+            "$(json_escape "$ANDROID_METADATA_CANDIDATES")"
         printf '"sd":{"path":"%s","esp":"%s","system":"%s","data":"%s"},' \
             "$(json_escape "$SD_DISK")" "$(json_escape "$SD_ESP")" \
             "$(json_escape "$SD_SYS")" "$(json_escape "$SD_DATA")"
-        printf '"system_image":{"path":"%s","bytes":%s},' \
-            "$(json_escape "$SYSTEM_IMAGE_RESOLVED")" "$SYSTEM_IMAGE_BYTES"
+        printf '"system_image":{"path":"%s","bytes":%s,"slot":"%s"},' \
+            "$(json_escape "$SYSTEM_IMAGE_RESOLVED")" "$SYSTEM_IMAGE_BYTES" \
+            "$(json_escape "$SYSTEM_SLOT_RESOLVED")"
         printf '"boot_source":{"path":"%s","bytes":%s},' \
             "$(json_escape "$BOOT_SOURCE_RESOLVED")" "$BOOT_FILES_BYTES"
         printf '"defaults":{"esp_size":"512M","system_size":"0G","data_size":"16G"},'
@@ -841,6 +1006,10 @@ cmd_probe() {
 目标: $TARGET  $TARGET_MODEL  $DISK_BUS  serial=$TARGET_SERIAL  $(bytes_to_mib "$TARGET_SIZE") MiB
 userdata: $P49 (p$USERDATA_NUM)  start=$P49_START sectors=$P49_SIZE
 已安装内置 Linux: $([ "$installed" = true ] && echo 是 || echo 否)
+已有 ArmDeck 结构可复用: $([ "$REUSE_EXISTING" = 1 ] && echo 是 || echo 否)
+Android 检测: $([ "$ANDROID_PRESENT" = 1 ] && echo 是 || echo 否)
+  userdata fs: ${ANDROID_USERDATA_FSTYPE:-未知(加密或空)}
+  metadata 候选: ${ANDROID_METADATA_CANDIDATES:-无}
 SD: $SD_DISK
   ESP:    $SD_ESP
   system: $SD_SYS
@@ -876,11 +1045,52 @@ cmd_plan() {
     prepare_sd_source
     compute_constraints
 
+    local plan_ad_mode="${ANDROID_DATA_MODE:-}"
+    if [ -z "$plan_ad_mode" ]; then
+        if [ "$ANDROID_PRESENT" = 1 ] && [ "$REUSE_EXISTING" = 0 ]; then
+            plan_ad_mode="unset"
+        else
+            plan_ad_mode="keep"
+        fi
+    fi
+
+    if [ "$REUSE_EXISTING" = 1 ]; then
+        local esp_s esp_e data_s data_e ud_s ud_e
+        ud_s=$P49_START; ud_e=$(( P49_START + P49_SIZE - 1 ))
+        esp_s=$(part_start "$EXISTING_ESP_DEV"); esp_e=$(( esp_s + $(part_size "$EXISTING_ESP_DEV") - 1 ))
+        data_s=$(part_start "$EXISTING_DATA_DEV"); data_e=$(( data_s + $(part_size "$EXISTING_DATA_DEV") - 1 ))
+        if [ "$JSON" = 1 ]; then
+            printf '{'
+            printf '"target":"%s","esp_size_bytes":%s,"system_size_bytes":0,"data_size_bytes":%s,"userdata_size_bytes":%s,' \
+                "$(json_escape "$TARGET")" "$(sectors_to_bytes "$(part_size "$EXISTING_ESP_DEV")")" \
+                "$(sectors_to_bytes "$(part_size "$EXISTING_DATA_DEV")")" \
+                "$(sectors_to_bytes "$P49_SIZE")"
+            printf '"reuse_existing":true,"partitions":[' 
+            printf '{"number":%s,"name":"userdata","start":%s,"end":%s,"type":"0700"},' \
+                "$USERDATA_NUM" "$ud_s" "$ud_e"
+            printf '{"number":%s,"name":"ESP","start":%s,"end":%s,"type":"EF00"},' \
+                "$EXISTING_ESP_NUM" "$esp_s" "$esp_e"
+            printf '{"number":%s,"name":"ARMDECK","start":%s,"end":%s,"type":"8300"}' \
+                "$EXISTING_DATA_NUM" "$data_s" "$data_e"
+            printf '],"serial":"%s","bus":"%s","tail_end":%s,' \
+                "$(json_escape "$TARGET_SERIAL")" "$DISK_BUS" "$TAIL_END"
+            printf '"android_data":"%s",' "$(json_escape "$plan_ad_mode")"
+            printf '"customize":{"locale":"%s","timezone":"%s","session":"%s","hostname":"%s","autologin":"%s"},' \
+                "${OPT_LOCALE:-keep}" "${OPT_TIMEZONE:-keep}" "${OPT_SESSION:-keep}" \
+                "${OPT_HOSTNAME:-keep}" "${OPT_AUTOLOGIN:-keep}"
+            printf '"warnings":[]}\n'
+        else
+            log "检测到已有 ArmDeck 结构：计划复用现有 ESP($EXISTING_ESP_DEV) + ARMDECK($EXISTING_DATA_DEV)，不缩小 userdata。"
+            printf '\n仅计划，未写入。执行 install 才会应用。\n' >&2
+        fi
+        return 0
+    fi
+
     resolve_sizes
     compute_layout
 
-    if part_by_any "$TARGET" ESP >/dev/null 2>&1; then
-        log "警告：检测到已安装内置 Linux；该计划会再次缩小 userdata，重装请先恢复 GPT"
+    if [ -n "$FOREIGN_TAIL_NUMS" ]; then
+        log "警告：userdata 后存在旧 Linux 分区，将在计划中删除并重建:${FOREIGN_TAIL_DESC}"
     fi
 
     if [ "$JSON" = 1 ]; then
@@ -888,7 +1098,7 @@ cmd_plan() {
         printf '"target":"%s","esp_size_bytes":%s,"system_size_bytes":0,"data_size_bytes":%s,"userdata_size_bytes":%s,' \
             "$(json_escape "$TARGET")" "$(sectors_to_bytes "$ESP_SEC")" \
             "$(sectors_to_bytes "$DATA_SEC")" "$(sectors_to_bytes "$USERDATA_SEC")"
-        printf '"partitions":['
+        printf '"reuse_existing":false,"partitions":['
         printf '{"number":%s,"name":"userdata","start":%s,"end":%s,"type":"0700"},' \
             "$USR_NUM" "$USERDATA_START" "$USERDATA_END"
         printf '{"number":%s,"name":"ESP","start":%s,"end":%s,"type":"EF00"},' \
@@ -897,10 +1107,11 @@ cmd_plan() {
             "$DATA_NUM" "$DATA_START" "$DATA_END"
         printf '],"serial":"%s","bus":"%s","tail_end":%s,' \
             "$(json_escape "$TARGET_SERIAL")" "$DISK_BUS" "$TAIL_END"
+        printf '"android_data":"%s",' "$(json_escape "$plan_ad_mode")"
         printf '"customize":{"locale":"%s","timezone":"%s","session":"%s","hostname":"%s","autologin":"%s"},' \
             "${OPT_LOCALE:-keep}" "${OPT_TIMEZONE:-keep}" "${OPT_SESSION:-keep}" \
             "${OPT_HOSTNAME:-keep}" "${OPT_AUTOLOGIN:-keep}"
-        printf '"warnings":[]}\n' 
+        printf '"warnings":[]}\n'
     else
         print_layout
         printf '\n仅计划，未写入。执行 install 才会应用。\n' >&2
@@ -1060,6 +1271,9 @@ partition_disk() {
         p=${b##*/}
         num=$(cat "$b/partition" 2>/dev/null || true)
         [ "$num" = "$USR_NUM" ] && continue
+        case " $FOREIGN_TAIL_NUMS " in
+            *" $num "*) continue ;;
+        esac
         printf '%s %s %s\n' "$(part_name_of "/dev/$p")" \
             "$(cat "$b/start" 2>/dev/null)" \
             "$(cat "$b/size" 2>/dev/null)" >>"$before"
@@ -1076,6 +1290,15 @@ partition_disk() {
         restore_gpt_backup
         die 5 "$*"
     }
+    # 旧的非 ArmDeck Linux 分区（userdata 之后、保护分区之前）先删掉；
+    # GPT 备份已在上面保存，失败时 partition_fail 会恢复。
+    if [ -n "$FOREIGN_TAIL_NUMS" ]; then
+        log "删除 userdata 后的旧 Linux 分区:${FOREIGN_TAIL_DESC}"
+        for num in $(printf '%s\n' $FOREIGN_TAIL_NUMS | sort -rn); do
+            sgdisk --delete="$num" "$TARGET" >/dev/null ||
+                partition_fail "删除旧分区 p$num 失败，已恢复原 GPT"
+        done
+    fi
     sgdisk --delete="$USR_NUM" "$TARGET" >/dev/null || die 5 "删除 userdata 失败"
     sgdisk --new="$USR_NUM":"$usr_s":"$usr_e" --typecode="$USR_NUM":0700 \
         --change-name="$USR_NUM":userdata "$TARGET" >/dev/null ||
@@ -1126,6 +1349,114 @@ partition_disk() {
     fi
     step_done "partition"
     log "分区完成: userdata=p$USR_NUM ESP=$ESP_DEV ARMDECK=$DATA_DEV"
+}
+
+check_android_metadata_candidate() { # <dev> <mnt>
+    local dev=$1 mnt=$2 fs
+    fs=$(blkid -o value -s TYPE "$dev" 2>/dev/null || true)
+    case "$fs" in
+        ext4|f2fs) ;;
+        *) return 1 ;;
+    esac
+    mkdir -p "$mnt" || return 1
+    umount "$mnt" 2>/dev/null || true
+    case "$fs" in
+        ext4)
+            mount -t ext4 -o ro,noload "$dev" "$mnt" 2>/dev/null ||
+                mount -t ext4 -o ro "$dev" "$mnt" 2>/dev/null ||
+                return 1
+            ;;
+        f2fs)
+            mount -t f2fs -o ro "$dev" "$mnt" 2>/dev/null || return 1
+            ;;
+    esac
+    if [ -d "$mnt/vold/metadata_encryption" ]; then
+        ANDROID_METADATA_DEV="$dev"
+        ANDROID_METADATA_FS="$fs"
+        umount "$mnt" 2>/dev/null || true
+        return 0
+    fi
+    umount "$mnt" 2>/dev/null || true
+    return 1
+}
+
+find_android_metadata_partition() {
+    local mnt="$WORKDIR/meta-probe" name p b num tried=" "
+    ANDROID_METADATA_DEV=""
+    ANDROID_METADATA_FS=""
+
+    # 优先候选：MTK 通常是 md_udc，高通通常是 metadata。
+    for name in md_udc metadata; do
+        p=$(part_by_name "$name" "$TARGET" || true)
+        [ -n "$p" ] || continue
+        case "$tried" in *" $p "*) continue ;; esac
+        tried="$tried$p "
+        if check_android_metadata_candidate "$p" "$mnt"; then
+            log "Android metadata 加密分区: $p ($ANDROID_METADATA_FS)"
+            return 0
+        fi
+    done
+
+    # 回退：扫描目标盘上其余 ext4/f2fs 分区，只读挂载确认是否包含 key 目录。
+    for b in $(part_nodes "$TARGET"); do
+        num=$(cat "$b/partition" 2>/dev/null || true)
+        case "$num" in
+            "${USERDATA_NUM:-}"|"${ESP_NUM:-}"|"${DATA_NUM:-}") continue ;;
+        esac
+        p="/dev/${b##*/}"
+        case "$tried" in *" $p "*) continue ;; esac
+        tried="$tried$p "
+        if check_android_metadata_candidate "$p" "$mnt"; then
+            log "Android metadata 加密分区（扫描）: $p ($ANDROID_METADATA_FS)"
+            return 0
+        fi
+    done
+    return 1
+}
+
+clear_android_metadata_key() {
+    local dev="$ANDROID_METADATA_DEV" fs="$ANDROID_METADATA_FS" mnt="$WORKDIR/meta"
+    do_mount "$dev" "$mnt" -t "$fs"
+    if [ ! -d "$mnt/vold/metadata_encryption" ]; then
+        do_umount "$mnt" 2>/dev/null || true
+        return 1
+    fi
+    rm -rf "$mnt/vold/metadata_encryption" || {
+        do_umount "$mnt" 2>/dev/null || true
+        return 1
+    }
+    sync
+    do_umount "$mnt" || return 1
+    return 0
+}
+
+wipe_android_data() {
+    local ud
+    step "android-wipe"
+    if find_android_metadata_partition; then
+        clear_android_metadata_key || {
+            restore_gpt_backup
+            die 5 "清除 Android metadata 加密密钥失败"
+        }
+    else
+        log "警告: 未找到可挂载的 /metadata/vold/metadata_encryption，跳过删除 Android 加密密钥（可能已清空或无 metadata 加密）"
+    fi
+    ud=$(part_path "$TARGET" "$USERDATA_NUM")
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        [ -b "$ud" ] && break
+        sleep 1
+        partprobe "$TARGET" 2>/dev/null || true
+        udevadm settle 2>/dev/null || true
+    done
+    [ -b "$ud" ] || { restore_gpt_backup; die 5 "找不到 userdata 分区节点: $ud"; }
+    dd if=/dev/zero of="$ud" bs=1M count=8 conv=fsync status=none || {
+        restore_gpt_backup
+        die 5 "清零 Android userdata 前 8 MiB 失败: $ud"
+    }
+    sync
+    log "已清空 Android 数据状态: metadata=${ANDROID_METADATA_DEV:-none} userdata=$ud (前 8 MiB)"
+    jmsg android-wipe mode wipe metadata "${ANDROID_METADATA_DEV:-none}" userdata "$ud"
+    step_done "android-wipe"
 }
 
 format_partitions() {
@@ -1302,7 +1633,7 @@ populate_customize() {
             [ -n "$OPT_SESSION" ] && printf 'DefaultSession=%s.desktop\n' "$session_id"
             printf 'RememberLastSession=false\n'
             if [ "$OPT_AUTOLOGIN" = 1 ]; then
-                printf '\n[Autologin]\nUser=armdeck\nSession=%s\nRelogin=false\n' \
+                printf '\n[Autologin]\nUser=armdeck\nSession=%s\nRelogin=true\n' \
                     "$session_id"
             fi
         } >"$etc/sddm.conf.d/05-install.conf" || die 5 "写入 sddm 会话配置失败"
@@ -1504,23 +1835,52 @@ cmd_install() {
         DATA_NUM=$(part_num "$DATA_DEV")
         SYS_DEV=""; SYS_NUM=""
         prepare_sd_source
+        if [ "$ANDROID_DATA_MODE" = wipe ]; then
+            P49=$(part_by_name userdata "$TARGET" || true)
+            [ -n "$P49" ] || die 3 "目标上没有 userdata 分区，无法清空 Android 数据"
+            USERDATA_NUM=$(part_num "$P49" || true)
+            TAIL_END=$(disk_tail_end "$TARGET" || true)
+            detect_android_target
+        fi
         log "resume：跳过分区，直接从格式化继续"
     else
         prepare_target
         prepare_sd_source
-        if part_by_any "$TARGET" ESP >/dev/null 2>&1; then
-            die 3 "检测到已安装内置 Linux；升级内核请用 update-boot，重装请先恢复原 GPT（或使用 --resume 仅重做文件系统）"
+        if [ "$REUSE_EXISTING" = 1 ]; then
+            ESP_DEV="$EXISTING_ESP_DEV"
+            DATA_DEV="$EXISTING_DATA_DEV"
+            ESP_NUM="$EXISTING_ESP_NUM"
+            DATA_NUM="$EXISTING_DATA_NUM"
+            SYS_DEV=""; SYS_NUM=""
         fi
     fi
     compute_constraints
+
+    # Android 数据策略：
+    #   - 已有 ArmDeck 结构复用 / --resume：不动 userdata，默认保留 Android 数据
+    #   - 全新调整 userdata：必须显式 --android-data=keep|wipe
+    if [ "$REUSE_EXISTING" = 1 ]; then
+        [ -n "$ANDROID_DATA_MODE" ] || ANDROID_DATA_MODE=keep
+        log "复用已有 ArmDeck 分区：不缩小 userdata，Android 数据保持原样"
+    elif [ "$RESUME" = 1 ]; then
+        [ -n "$ANDROID_DATA_MODE" ] || ANDROID_DATA_MODE=keep
+    else
+        if [ "$ANDROID_PRESENT" = 1 ] && [ -z "$ANDROID_DATA_MODE" ]; then
+            die 3 "检测到 Android 分区：请显式指定 --android-data=keep（保留 Android 数据，但 Android 可能无法启动）或 --android-data=wipe（清空 Android 数据，Android 系统保留并在下次启动自动重建）"
+        fi
+        [ -n "$ANDROID_DATA_MODE" ] || ANDROID_DATA_MODE=keep
+        if [ "$ANDROID_DATA_MODE" = keep ] && [ "$ANDROID_PRESENT" = 1 ]; then
+            log "警告: --android-data=keep 不会主动清空 Android，但会缩小 userdata；被划入 ESP/ARMDECK 的尾部区域数据会被覆盖且无法恢复。安装后 Android 通常无法启动；卸载内部 Linux 只能恢复分区大小，不能恢复被覆盖的数据。请先备份重要数据。"
+        fi
+    fi
 
     local tools
     tools=$(missing_tools)
     [ -z "$tools" ] || die 3 "缺少工具: $tools"
 
     # size selection: dry-run never prompts, standalone install does.
-    if [ "$RESUME" = 1 ]; then
-        : # layout is already on disk; no size prompt
+    if [ "$RESUME" = 1 ] || [ "$REUSE_EXISTING" = 1 ]; then
+        : # layout is already on disk / reused; no size prompt
     elif [ "$DRY_RUN" = 1 ]; then
         resolve_sizes
     elif [ "$ASSUME_YES" = 0 ] && [ -t 0 ]; then
@@ -1538,9 +1898,14 @@ cmd_install() {
         [ "$ASSUME_YES" = 1 ] || die 4 "非交互模式需要 --yes"
         resolve_sizes
     fi
-    if [ "$RESUME" = 0 ]; then
+    if [ "$RESUME" = 0 ] && [ "$REUSE_EXISTING" = 0 ]; then
         compute_layout
         print_layout
+        if [ -n "$FOREIGN_TAIL_NUMS" ]; then
+            log "提示：userdata 后的旧 Linux 分区将被删除并重建:${FOREIGN_TAIL_DESC}"
+        fi
+    elif [ "$REUSE_EXISTING" = 1 ]; then
+        log "复用已有 ArmDeck 结构: ESP=$ESP_DEV ARMDECK=$DATA_DEV（不调整 userdata）"
     else
         log "resume: $ESP_DEV / $DATA_DEV"
     fi
@@ -1554,8 +1919,12 @@ cmd_install() {
     # confirmation
     if [ "$ASSUME_YES" = 0 ]; then
         local ans
-        printf '\n将把 %s 的 userdata(p%s) 缩小到前部，并清空其后空间用于安装。输入 YES 继续: ' \
-            "$TARGET" "$USR_NUM" >&2
+        if [ "$RESUME" = 1 ] || [ "$REUSE_EXISTING" = 1 ]; then
+            printf '\n将复用/重装现有 ESP 与 ARMDECK 分区（不调整 userdata，Android 数据保留）。输入 YES 继续: ' >&2
+        else
+            printf '\n将把 %s 的 userdata(p%s) 缩小到前部，并在其后重建 ESP + ARMDECK（Android 数据模式: %s）。输入 YES 继续: ' \
+                "$TARGET" "$USR_NUM" "$ANDROID_DATA_MODE" >&2
+        fi
         read -r ans || die 4 "没有确认"
         [ "$ans" = YES ] || die 4 "已取消"
     else
@@ -1566,16 +1935,19 @@ cmd_install() {
         esac
     fi
 
-    jmsg install target "$TARGET" esp_size "$ESP_SIZE" data_size "$DATA_SIZE"
+    jmsg install target "$TARGET" esp_size "$ESP_SIZE" data_size "$DATA_SIZE" android_data "$ANDROID_DATA_MODE"
 
-    if [ "$RESUME" = 0 ]; then
+    if [ "$RESUME" = 0 ] && [ "$REUSE_EXISTING" = 0 ]; then
         cleanup_stale_gpt_entries "$TARGET"
         backup_gpt
         write_test
         partition_disk
     else
-        # still keep a copy of the current (already new) GPT
+        # still keep a copy of the current GPT
         backup_gpt
+    fi
+    if [ "$ANDROID_DATA_MODE" = wipe ]; then
+        wipe_android_data
     fi
     format_partitions
     create_subvols
@@ -1716,6 +2088,13 @@ $PROG $VERSION - ArmDeck 内置存储安装器
   --boot-dir NAME      ESP 内目录名，默认 ARMDECK
   --boot-source DIR    启动文件来源目录
   --system-image FILE  ARMDECKSYS 路径
+  --android-data MODE  检测到 Android 且需调整 userdata 时必需：
+                       keep = 保留 Android 数据（不主动清空），但缩小 userdata 后 Android
+                              通常无法启动；被划给 ESP/ARMDECK 的尾部区域数据会被覆盖丢失；
+                              卸载内部 Linux 只恢复分区大小，不恢复被覆盖数据，请先备份。
+                       wipe = 清空 Android 应用和数据（Android 系统保留）：删除 metadata
+                              加密密钥并清零 userdata 前 8 MiB，Android 下次启动自动重建
+                              userdata，可直接进入系统（推荐）。
   --copy-home[=BOOL]   复制 SD 的 /home，默认 false
   --clone-overlay[=BOOL] 复制 SD 的 @overlayA/upper，默认 false
   --keep-prev[=BOOL]   更新时保留上一版，默认 true
@@ -1775,6 +2154,8 @@ parse_opts() {
             --boot-source=*) BOOT_SOURCE=${1#*=}; shift ;;
             --system-image) SYSTEM_IMAGE=${2:?}; shift 2 ;;
             --system-image=*) SYSTEM_IMAGE=${1#*=}; shift ;;
+            --android-data) ANDROID_DATA_MODE=${2:?}; shift 2 ;;
+            --android-data=*) ANDROID_DATA_MODE=${1#*=}; shift ;;
             --copy-home) COPY_HOME=1; shift ;;
             --copy-home=*) COPY_HOME=$(parse_bool "${1#*=}") || die 2 "布尔值无效"; shift ;;
             --no-copy-home) COPY_HOME=0; shift ;;
@@ -1802,6 +2183,10 @@ parse_opts() {
             *) die 2 "未知参数: $1" ;;
         esac
     done
+    case "$ANDROID_DATA_MODE" in
+        ''|keep|wipe) ;;
+        *) die 2 "--android-data 只能为 keep 或 wipe（收到: $ANDROID_DATA_MODE）" ;;
+    esac
 }
 
 main() {

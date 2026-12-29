@@ -1,0 +1,12 @@
+#!/bin/sh
+# Copyright (c) 2026 ArmDeck
+# udev 辅助程序：读取 DTB model，仅输出规则需要的机型标记。
+# 不维护完整机型表，也不处理其他逻辑。
+# udev helper: read DTB model and emit only the machine flags rules need.
+# No full device table and no other logic.
+set -u
+MODEL="$({ tr -d '\0' < /sys/firmware/devicetree/base/model; } 2>/dev/null || true)"
+case "$MODEL" in
+	"KONKR Pocket FIT Elite") echo "ARMDECK_KONKR_PFE=1" ;;
+esac
+exit 0

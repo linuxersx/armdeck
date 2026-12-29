@@ -37,6 +37,7 @@
 #include <string.h>
 #include <sys/file.h>
 #include <sys/ioctl.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/utsname.h>
@@ -44,6 +45,25 @@
 #include <time.h>
 #include <unistd.h>
 #include <gio/gio.h>
+
+#ifndef AF_BLUETOOTH
+#define AF_BLUETOOTH 31
+#endif
+#define ARMDECK_BTPROTO_HCI 1
+#define ARMDECK_HCI_DEV_NONE 0xffff
+#define ARMDECK_HCI_CHANNEL_MONITOR 2
+
+/* Wi-Fi 活动阈值：按采样窗口内的平均字节率判断，避免单次 500ms 突发
+ * 误判，也避免低码率音频/下载被误认为无活动。
+ * Wi-Fi activity threshold: use the average byte rate over the sample window
+ * to avoid single 500ms burst false positives and missing low-bitrate traffic. */
+#define WIFI_ACTIVITY_BYTES_PER_SEC 4096ULL
+
+struct armdeck_sockaddr_hci {
+    sa_family_t hci_family;
+    unsigned short hci_dev;
+    unsigned short hci_channel;
+};
 
 #define CONF "/etc/armdeck/powerd.conf"
 #define RUNDIR "/run/armdeck"
@@ -54,6 +74,7 @@
 #define WIFI_PS_MARK RUNDIR "/wifi-ps-before"
 #define FAKE_WIFI RUNDIR "/fakedozed-wifi"
 #define FAKE_BT RUNDIR "/fakedozed-bt"
+#define FAKE_BT_RECONNECT RUNDIR "/fakedozed-bt-reconnect"
 #define FAKE_UDC RUNDIR "/fakedozed-udc"
 #define FAN_OFF_MARK RUNDIR "/fan-off"
 #define BRIGHT_SAVE RUNDIR "/brightness-before"
@@ -119,7 +140,7 @@ static struct config cfg = {
     .backend = "auto",
     .deep_ok = 0,
     .settle_sec = 2,
-    .fake_deep_sec = 60,
+    .fake_deep_sec = 30,
     .fake_usb_sec = 60,
     .usb_pc_keep = 1,
     .wifi_ps = 1,
@@ -209,6 +230,21 @@ static int read_int(const char *path, int def)
         return def;
     buf[n] = 0;
     return atoi(buf);
+}
+
+static unsigned long long read_ull(const char *path, unsigned long long def)
+{
+    char buf[64];
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    ssize_t n;
+    if (fd < 0)
+        return def;
+    n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0)
+        return def;
+    buf[n] = 0;
+    return strtoull(buf, NULL, 10);
 }
 
 static int write_str(const char *path, const char *value)
@@ -362,17 +398,184 @@ static unsigned long long wifi_bytes(void)
     unsigned long long sum = 0;
     wifi_iface(ifc, sizeof(ifc));
     snprintf(path, sizeof(path), "/sys/class/net/%s/statistics/rx_bytes", ifc);
-    sum += (unsigned long long)read_int(path, 0);
+    sum += read_ull(path, 0);
     snprintf(path, sizeof(path), "/sys/class/net/%s/statistics/tx_bytes", ifc);
-    sum += (unsigned long long)read_int(path, 0);
+    sum += read_ull(path, 0);
     return sum;
 }
 
-static int bt_connected(void)
+/* 蓝牙活动通过 HCI monitor 通道统计真实 HCI 流量；仅连接状态不算活动，
+ * 这样连着空闲蓝牙耳机/手柄也会按无活动计时进入 fake-dozed deep。
+ * Bluetooth activity is measured from real HCI traffic via the HCI monitor
+ * channel; connection state alone is not activity, so an idle connected
+ * headset/controller still reaches fake-dozed deep after the idle timeout. */
+static int bt_monitor_open(void)
 {
-    char out[4096];
-    run_cmd(out, sizeof(out), "bluetoothctl devices Connected 2>/dev/null");
-    return strstr(out, "Device ") != NULL;
+    int fd;
+    struct armdeck_sockaddr_hci addr;
+
+    fd = socket(AF_BLUETOOTH,
+                SOCK_RAW | SOCK_CLOEXEC | SOCK_NONBLOCK,
+                ARMDECK_BTPROTO_HCI);
+    if (fd < 0)
+        return -1;
+    memset(&addr, 0, sizeof(addr));
+    addr.hci_family = AF_BLUETOOTH;
+    addr.hci_dev = ARMDECK_HCI_DEV_NONE;
+    addr.hci_channel = ARMDECK_HCI_CHANNEL_MONITOR;
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static int bt_monitor_drain(int fd)
+{
+    char buf[4096];
+    int total = 0;
+    int reads = 0;
+
+    if (fd < 0)
+        return 0;
+    while (total < 256 * 1024 && reads++ < 256) {
+        ssize_t n = read(fd, buf, sizeof(buf));
+        if (n > 0) {
+            total += (int)n;
+            continue;
+        }
+        if (n < 0 && errno == EINTR)
+            continue;
+        break;
+    }
+    return total;
+}
+
+static int deep_irq_sum(const char *needle);
+
+static int rtc_alarm_irq_sum(void)
+{
+    FILE *f = fopen("/proc/interrupts", "r");
+    char line[1024];
+    int sum = 0;
+
+    if (!f)
+        return -1;
+    while (fgets(line, sizeof(line), f)) {
+        char *p;
+        if (!strstr(line, "rtc") || !strstr(line, "alarm"))
+            continue;
+        p = strchr(line, ':');
+        if (!p)
+            continue;
+        p++;
+        while (*p) {
+            while (*p == ' ' || *p == '\t')
+                p++;
+            if (*p < '0' || *p > '9')
+                break;
+            sum += (int)strtol(p, &p, 10);
+        }
+    }
+    fclose(f);
+    return sum;
+}
+
+static int usb_activity_irq_sum(void)
+{
+    int a = deep_irq_sum("dwc3");
+    int b = deep_irq_sum("xhci");
+    if (a < 0)
+        a = 0;
+    if (b < 0)
+        b = 0;
+    return a + b;
+}
+
+struct net_activity {
+    int started;
+    int bt_fd;
+    unsigned long long wifi_bytes;
+    long wifi_at;
+    int usb_irq;
+};
+
+static void net_activity_init(struct net_activity *a)
+{
+    memset(a, 0, sizeof(*a));
+    a->bt_fd = -1;
+    a->usb_irq = -1;
+}
+
+static void net_activity_reset(struct net_activity *a, long now)
+{
+    a->wifi_bytes = wifi_bytes();
+    a->wifi_at = now;
+    a->usb_irq = usb_activity_irq_sum();
+    (void)bt_monitor_drain(a->bt_fd);
+}
+
+static void net_activity_start(struct net_activity *a)
+{
+    static int warned;
+    long now = now_ms();
+
+    memset(a, 0, sizeof(*a));
+    a->bt_fd = bt_monitor_open();
+    if (a->bt_fd < 0) {
+        if (!warned) {
+            logmsg("bt monitor unavailable: %s; using timeout only",
+                   strerror(errno));
+            warned = 1;
+        }
+    }
+    a->started = 1;
+    net_activity_reset(a, now);
+}
+
+static void net_activity_stop(struct net_activity *a)
+{
+    if (a->bt_fd >= 0) {
+        close(a->bt_fd);
+        a->bt_fd = -1;
+    }
+    a->started = 0;
+}
+
+/* 返回 1 表示有 WiFi/蓝牙/USB 真实流量活动；include_radio=0 时只检查 USB
+ *（fake-dozed deep 关闭 WiFi/蓝牙后仍要让 USB 活动阻止进入 native）。
+ * 活动只重置空闲计时，不唤醒屏幕、不恢复射频。
+ * Returns 1 for real Wi-Fi/Bluetooth/USB traffic activity; with
+ * include_radio=0 only USB is checked (after fake-dozed deep turns off
+ * Wi-Fi/Bluetooth, USB activity must still block native suspend).
+ * Activity only resets the idle timer; it never wakes the screen or restores radios. */
+static int net_activity_poll(struct net_activity *a, long now, int include_radio)
+{
+    int active = 0;
+    long dt = now - a->wifi_at;
+
+    if (dt >= 200) {
+        unsigned long long cur = wifi_bytes();
+        unsigned long long delta = cur >= a->wifi_bytes ?
+                                   cur - a->wifi_bytes : 0;
+        a->wifi_bytes = cur;
+        a->wifi_at = now;
+        if (include_radio && delta * 1000ULL >=
+            WIFI_ACTIVITY_BYTES_PER_SEC * (unsigned long long)dt)
+            active = 1;
+    }
+    if (include_radio && bt_monitor_drain(a->bt_fd) > 0)
+        active = 1;
+    else if (!include_radio)
+        (void)bt_monitor_drain(a->bt_fd);
+
+    {
+        int cur = usb_activity_irq_sum();
+        if (a->usb_irq >= 0 && cur > a->usb_irq)
+            active = 1;
+        a->usb_irq = cur;
+    }
+    return active;
 }
 
 static int typec_host(void)
@@ -1108,14 +1311,54 @@ static void usb_resume_reconnect(void)
         logmsg("usb resume: UDC state=%s%s, soft reconnect",
                state[0] ? state : "unknown",
                usb_resume_force_reconnect ? " (forced)" : "");
-        if (write_str(soft_path, "disconnect") != 0) {
-            logmsg("usb resume: write disconnect failed");
-            continue;
+        /* quarantine 已在睡前写过 soft_connect=disconnect，resume 时 UDC 已停，
+         * 直接 connect 即可；再写一次 disconnect 只会触发内核 "UDC had already
+         * stopped" 警告并多等 500ms。非 quarantine 场景才先 disconnect 再 connect。
+         * quarantine already wrote soft_connect=disconnect before sleep, so UDC is
+         * stopped and a direct connect is enough; writing disconnect again only
+         * triggers "UDC had already stopped" and wastes 500ms. For non-quarantine
+         * cases do disconnect then connect. */
+        if (usb_resume_force_reconnect) {
+            if (write_str(soft_path, "connect") != 0) {
+                logmsg("usb resume: write connect failed");
+                continue;
+            }
+        } else {
+            if (write_str(soft_path, "disconnect") != 0) {
+                logmsg("usb resume: write disconnect failed");
+                continue;
+            }
+            usleep(300000);
+            if (write_str(soft_path, "connect") != 0) {
+                logmsg("usb resume: write connect failed");
+                continue;
+            }
         }
-        usleep(500000);
-        if (write_str(soft_path, "connect") != 0) {
-            logmsg("usb resume: write connect failed");
-            continue;
+        /* 只短暂确认是否重新枚举，不阻塞唤醒；失败由 adbd-watch 做 role/USB 重试。 */
+        /* Briefly check re-enumeration without blocking wake; failures are retried
+         * by adbd-watch via role/USB recovery. */
+        {
+            int k;
+            for (k = 0; k < 5; k++) {
+                usleep(100000);
+                state[0] = 0;
+                fd = open(state_path, O_RDONLY | O_CLOEXEC);
+                if (fd >= 0) {
+                    n = read(fd, state, sizeof(state) - 1);
+                    close(fd);
+                    if (n > 0) {
+                        state[n] = 0;
+                        state[strcspn(state, "\r\n")] = 0;
+                    }
+                }
+                if (!strcmp(state, "configured"))
+                    break;
+            }
+            if (!strcmp(state, "configured"))
+                logmsg("usb resume: UDC configured after reconnect");
+            else
+                logmsg("usb resume: UDC still %s; adbd-watch will retry",
+                       state[0] ? state : "unknown");
         }
     }
     globfree(&g);
@@ -1312,6 +1555,44 @@ static int mark_saved_enabled(const char *path)
     return strcmp(buf, "0") != 0;
 }
 
+static void bt_save_connected_devices(void)
+{
+    char out[4096];
+    FILE *f;
+    char *line, *save;
+    int count = 0;
+
+    unlink(FAKE_BT_RECONNECT);
+    if (run_cmd(out, sizeof(out),
+                "bluetoothctl devices Connected 2>/dev/null") < 0)
+        return;
+    f = fopen(FAKE_BT_RECONNECT, "w");
+    if (!f)
+        return;
+    for (line = strtok_r(out, "\n", &save); line;
+         line = strtok_r(NULL, "\n", &save)) {
+        char mac[20];
+        if (sscanf(line, "Device %19s", mac) == 1) {
+            fprintf(f, "%s\n", mac);
+            count++;
+        }
+    }
+    fclose(f);
+    if (!count)
+        unlink(FAKE_BT_RECONNECT);
+}
+
+static void bt_queue_reconnect(void)
+{
+    if (access(FAKE_BT_RECONNECT, F_OK) != 0)
+        return;
+    logmsg("fake-dozed: Bluetooth reconnect queued");
+    run_ok("(sleep 2; while read -r mac; do "
+           "[ -n \"$mac\" ] && timeout 15 bluetoothctl connect \"$mac\" "
+           ">/dev/null 2>&1; done < %s; rm -f %s) >/dev/null 2>&1 &",
+           FAKE_BT_RECONNECT, FAKE_BT_RECONNECT);
+}
+
 static void restore_radios(void)
 {
     char path[256];
@@ -1330,15 +1611,21 @@ static void restore_radios(void)
         if (mark_saved_enabled(FAKE_BT)) {
             logmsg("fake-dozed: restore Bluetooth on");
             run_ok("rfkill unblock bluetooth >/dev/null 2>&1");
+            bt_queue_reconnect();
         } else {
             logmsg("fake-dozed: Bluetooth was off before sleep; keep off");
+            unlink(FAKE_BT_RECONNECT);
         }
         unlink(FAKE_BT);
     }
     if (access(FAKE_UDC, F_OK) == 0) {
         udc_soft(path, sizeof(path));
-        if (path[0])
-            write_str(path, "1");
+        if (path[0]) {
+            if (write_str(path, "connect") == 0)
+                logmsg("fake-dozed: restore USB gadget");
+            else
+                logmsg("fake-dozed: restore USB gadget failed");
+        }
         unlink(FAKE_UDC);
     }
 }
@@ -1371,9 +1658,14 @@ static void usb_maybe_off(void)
         return;
     udc_soft(path, sizeof(path));
     if (path[0]) {
-        logmsg("fake-dozed: USB gadget off (no PC/host)");
-        write_str(path, "0");
-        write_str(FAKE_UDC, "1");
+        /* sysfs soft_connect 只接受 connect/disconnect，写 0/1 会 EINVAL。 */
+        /* sysfs soft_connect only accepts connect/disconnect; writing 0/1 returns EINVAL. */
+        if (write_str(path, "disconnect") == 0) {
+            logmsg("fake-dozed: USB gadget off (no PC/host)");
+            write_str(FAKE_UDC, "1");
+        } else {
+            logmsg("fake-dozed: USB gadget off failed");
+        }
     }
 }
 
@@ -1394,22 +1686,21 @@ static void deep_enter(void)
     }
     if (access(FAKE_BT, F_OK) != 0) {
         int was_on = radio_soft_enabled("bluetooth");
-        if (was_on == 0) {
-            /* 睡前蓝牙已软阻断：保持关闭，唤醒时不要 unblock。 */
-            /* Bluetooth was already soft-blocked before sleep: keep it off, do not unblock on wake. */
+        if (was_on <= 0) {
+            /* 睡前蓝牙已软阻断或无蓝牙设备：保持关闭，唤醒时不要 unblock。 */
+            /* Bluetooth was already soft-blocked or absent before sleep: keep it off, do not unblock on wake. */
             logmsg("fake-dozed: Bluetooth already off (keep off)");
             write_str(FAKE_BT, "0\n");
-        } else if (!bt_connected()) {
+            unlink(FAKE_BT_RECONNECT);
+        } else {
+            /* 空闲到点后即使有已连接设备也断开蓝牙；记录设备以便唤醒后重连。 */
+            /* Disconnect Bluetooth after idle even with connected devices; remember devices for reconnect on wake. */
+            bt_save_connected_devices();
             logmsg("fake-dozed: Bluetooth off");
             run_ok("rfkill block bluetooth >/dev/null 2>&1");
             write_str(FAKE_BT, "1\n");
         }
     }
-}
-
-static void deep_restore(void)
-{
-    restore_radios();
 }
 
 static void cleanup(void)
@@ -2796,12 +3087,13 @@ static void daemon_loop(void)
     int fds[MAX_DEVS], count;
     long power_down = 0, long_fired = 0;
     int fake_active = 0, fake_deep = 0;
-    long off_since = 0, last_activity = 0, last_sess = 0, last_bt = 0, last_usb = 0;
-    int bt_state = 0;
+    long off_since = 0, last_activity = 0, last_sess = 0, last_usb = 0;
+    long last_act_log = 0;
     int auto_suspend_sent = 0;
     int auto_suspend_started = 0;
     long auto_suspend_at = 0, auto_retry_after = 0;
-    unsigned long long last_wifi = wifi_bytes();
+    int rtc_irq_base = -1;
+    struct net_activity net_act;
     struct session sess;
     int have_sess = 0;
     int native_pending_seen = 0;
@@ -2810,6 +3102,7 @@ static void daemon_loop(void)
     int press_woke = 0;
     int explicit_sleep_seen = 0;
 
+    net_activity_init(&net_act);
     mkdir(RUNDIR, 0775);
     cleanup();
     lock_dbus_start();
@@ -2824,6 +3117,11 @@ static void daemon_loop(void)
     while (!stop) {
         long now = now_ms();
         int val, off, steam;
+
+        if (fake_active && !net_act.started)
+            net_activity_start(&net_act);
+        else if (!fake_active && net_act.started)
+            net_activity_stop(&net_act);
 
         if (wifi_reassert_pending && now >= wifi_reassert_at) {
             wifi_reassert_pending = 0;
@@ -3022,37 +3320,46 @@ static void daemon_loop(void)
                 fake_active = 1;
                 fake_deep = 0;
                 last_activity = now;
-                last_wifi = wifi_bytes();
+                rtc_irq_base = rtc_alarm_irq_sum();
+                if (net_act.started)
+                    net_activity_stop(&net_act);
+                net_activity_start(&net_act);
             }
         } else {
             off_since = 0;
         }
 
         if (fake_active) {
-            unsigned long long cur = wifi_bytes();
-            unsigned long long delta = cur - last_wifi;
-            int activity;
-            last_wifi = cur;
-            if (now - last_bt > 15000) {
-                /* 蓝牙已被 deep 阶段 rfkill block 时无需再 spawn bluetoothctl。 */
-                /* When Bluetooth was already rfkill blocked in the deep stage, no need to spawn bluetoothctl again. */
-                if (access(FAKE_BT, F_OK) == 0)
-                    bt_state = 0;
-                else
-                    bt_state = bt_connected();
-                last_bt = now;
+            int rtc_now = rtc_alarm_irq_sum();
+            if (rtc_irq_base >= 0 && rtc_now > rtc_irq_base) {
+                /* fake-dozed 只允许电源键/RTC 唤醒；WiFi/蓝牙/USB 活动只重置计时。 */
+                /* fake-dozed only wakes on power key/RTC; WiFi/BT/USB activity only resets the idle timer. */
+                logmsg("fake-dozed: rtc alarm wake");
+                wake_up();
+                lock_handle_resume("rtc-wake");
+                fake_active = 0;
+                fake_deep = 0;
+                auto_suspend_sent = 0;
+                auto_suspend_started = 0;
+                auto_suspend_at = 0;
+                auto_retry_after = 0;
+                off_since = 0;
+                last_activity = 0;
+                rtc_irq_base = -1;
+                continue;
             }
-            activity = delta > 16384 || bt_state;
-            if (activity) {
+            if (net_activity_poll(&net_act, now, !fake_deep)) {
+                /* 射频关闭后仍监测 USB；任何活动只推迟 native，不唤醒/不恢复射频。 */
+                /* USB is still monitored after radios are off; activity only delays native,
+                 * never wakes the device or restores radios. */
                 last_activity = now;
                 auto_suspend_sent = 0;
                 auto_suspend_started = 0;
                 auto_suspend_at = 0;
                 auto_retry_after = 0;
-                if (fake_deep) {
-                    deep_restore();
-                    fake_deep = 0;
-                    logmsg("activity: restore fake-dozed radios");
+                if (now - last_act_log >= 10000) {
+                    logmsg("activity: network/USB traffic, idle timer reset");
+                    last_act_log = now;
                 }
             }
             if (now - off_since >= cfg.fake_usb_sec * 1000L &&
@@ -3064,6 +3371,7 @@ static void daemon_loop(void)
                 logmsg("fake-dozed: deep (radios)");
                 deep_enter();
                 fake_deep = 1;
+                net_activity_reset(&net_act, now);
             }
         }
 
@@ -3196,7 +3504,10 @@ static void daemon_loop(void)
                     fake_deep = 0;
                     off_since = now;
                     last_activity = now;
-                    last_wifi = wifi_bytes();
+                    rtc_irq_base = rtc_alarm_irq_sum();
+                    if (net_act.started)
+                        net_activity_stop(&net_act);
+                    net_activity_start(&net_act);
                     continue;
                 }
                 logmsg("short press: screen off (%s)",
@@ -3225,7 +3536,10 @@ static void daemon_loop(void)
                 fake_deep = 0;
                 off_since = now;
                 last_activity = now;
-                last_wifi = wifi_bytes();
+                rtc_irq_base = rtc_alarm_irq_sum();
+                if (net_act.started)
+                    net_activity_stop(&net_act);
+                net_activity_start(&net_act);
             }
         }
         if (power_down && have_sess && !strcmp(sess.kind, "steam") &&
@@ -3238,49 +3552,135 @@ static void daemon_loop(void)
             long_fired = 1;
 
     }
+    net_activity_stop(&net_act);
     for (int i = 0; i < count; i++)
         close(fds[i]);
     cleanup();
 }
 
-static void sleep_fake(void)
+/*
+ * 进入 fake-dozed 浅休眠并等待无 WiFi/蓝牙活动：
+ * Enter fake-dozed light sleep and wait for Wi-Fi/Bluetooth activity to stop:
+ *   - FAKE_DEEP_SEC 无活动后关 WiFi/蓝牙（fake-dozed deep）；
+ *   - allow_native=1 时，NATIVE_IDLE_SEC 无活动返回 0，调用方继续 native suspend；
+ *   - allow_native=0 时，一直保持 fake-dozed 等电源键唤醒，返回 1；
+ *   - 期间电源键/信号唤醒会清理状态并返回 1。
+ *   - after FAKE_DEEP_SEC idle turn off Wi-Fi/Bluetooth (fake-dozed deep);
+ *   - with allow_native=1, return 0 after NATIVE_IDLE_SEC idle so caller can enter native suspend;
+ *   - with allow_native=0, stay in fake-dozed until power key wake, returning 1;
+ *   - power key/signal wake during the wait cleans up state and returns 1.
+ */
+static int fake_doze_loop(int allow_native)
 {
     int fds[MAX_DEVS], count, val;
     long last_scan;
+    long doze_start, last_activity, last_usb = 0, last_act_log = 0;
+    int fake_radio_deep;
+    int ready = 0;
+    int rtc_base = -1;
+    struct net_activity net;
+
     mkdir(RUNDIR, 0775);
-    logmsg("fake suspend: enter");
+    logmsg(allow_native ? "fake-dozed: enter (pre-native)"
+                        : "fake suspend: enter");
     count = open_power_devices(fds, MAX_DEVS);
     g_power_fds = fds;
     g_power_fd_count = count;
     last_scan = now_ms();
     if (write_str(SLEEPING, "1\n") != 0)
-        logmsg("fake suspend: cannot write sleeping marker");
+        logmsg("fake-dozed: cannot write sleeping marker");
     write_str(STATE, "1\n");
     blank(1);
     light_enter();
-    deep_enter();
-    usb_maybe_off();
+    fake_radio_deep = access(FAKE_WIFI, F_OK) == 0 ||
+                      access(FAKE_BT, F_OK) == 0;
+
     if (freeze_user(1)) {
-        logmsg("fake suspend: power key aborted freeze");
+        logmsg("fake-dozed: power key aborted freeze");
     } else {
+        net_activity_init(&net);
+        net_activity_start(&net);
+        doze_start = now_ms();
+        last_activity = doze_start;
+        rtc_base = rtc_alarm_irq_sum();
         while (!stop) {
+            long now = now_ms();
+            int key_press;
+
             if (have_invalid_power_fd(fds, count) ||
-                now_ms() - last_scan >= 30000) {
+                now - last_scan >= 30000) {
                 count = rescan_power_devices(fds, count, MAX_DEVS);
                 g_power_fd_count = count;
                 last_scan = now_ms();
             }
-            if (read_power_events(fds, count, &val, 300) && val == 1) {
-                logmsg("fake suspend: power key wake");
+            val = 0;
+            key_press = read_power_events(fds, count, &val, 500) &&
+                        val == 1;
+            now = now_ms();
+            if (key_press) {
+                logmsg("fake-dozed: power key wake");
                 break;
             }
+            if (access(STATE, F_OK) != 0) {
+                /* daemon/外部已执行 wake_up（例如 CLI wake 或亮屏）。 */
+                /* daemon/external already ran wake_up (e.g. CLI wake or screen-on). */
+                logmsg("fake-dozed: external wake");
+                break;
+            }
+            {
+                int rtc_now = rtc_alarm_irq_sum();
+                if (rtc_base >= 0 && rtc_now > rtc_base) {
+                    logmsg("fake-dozed: rtc alarm wake");
+                    break;
+                }
+            }
+            if (net_activity_poll(&net, now, !fake_radio_deep)) {
+                last_activity = now;
+                if (now - last_act_log >= 10000) {
+                    logmsg("fake-dozed: network/USB traffic, idle timer reset");
+                    last_act_log = now;
+                }
+            }
+            if (now - doze_start >= cfg.fake_usb_sec * 1000L &&
+                now - last_usb >= 10000) {
+                usb_maybe_off();
+                last_usb = now;
+            }
+            if (!fake_radio_deep &&
+                now - last_activity >= cfg.fake_deep_sec * 1000L) {
+                logmsg("fake-dozed: deep (radios)");
+                deep_enter();
+                fake_radio_deep = 1;
+                net_activity_reset(&net, now);
+            }
+            if (allow_native) {
+                long native_sec = cfg.native_idle_sec > 0 ?
+                                  cfg.native_idle_sec : cfg.fake_deep_sec;
+                if (native_sec < 1)
+                    native_sec = 1;
+                if (now - last_activity >= native_sec * 1000L) {
+                    logmsg("fake-dozed: idle threshold reached");
+                    ready = 1;
+                    break;
+                }
+            }
         }
+        net_activity_stop(&net);
     }
-    wake_up();
     close_power_devices(fds, count);
     g_power_fds = NULL;
     g_power_fd_count = 0;
+    if (ready)
+        return 0;
+    if (access(STATE, F_OK) == 0)
+        wake_up();
     unlink(SLEEPING);
+    return 1;
+}
+
+static void sleep_fake(void)
+{
+    (void)fake_doze_loop(0);
 }
 
 static int sleep_native(const char *mode)
@@ -3524,6 +3924,18 @@ static void sleep_dispatch(void)
             deep_log_write("blocked: native-bad marker present; guard=1; fake-dozed");
         } else if (table_native_mode(mode, sizeof(mode)) &&
                    mem_sleep_has(mode)) {
+            int pre_dozed = 0;
+
+            /* 显式/Steam 自动 sleep 也先进入 fake-dozed，等 WiFi/蓝牙
+             * 无活动达到 NATIVE_IDLE_SEC 后再升级到 native deep/s2idle。
+             * Explicit/Steam auto sleep also enters fake-dozed first and only
+             * upgrades to native deep/s2idle after Wi-Fi/BT idle reaches
+             * NATIVE_IDLE_SEC. */
+            if (!already_dozed) {
+                if (fake_doze_loop(1) != 0)
+                    return; /* 等待期间已唤醒/终止 */
+                pre_dozed = 1;
+            }
             if (sleep_native(mode) == 0) {
                 if (taiji_lock && !daemon_up) {
                     /* 没有 daemon 时由本进程恢复屏幕；daemon 在跑时它会在
@@ -3532,7 +3944,11 @@ static void sleep_dispatch(void)
                      * wake_up + emit Resumed after NATIVE_PENDING disappears. */
                     wake_up();
                     lock_handle_resume("sleep-native");
+                } else if (!taiji_lock && pre_dozed) {
+                    wake_up();
                 }
+                if (pre_dozed)
+                    unlink(SLEEPING);
                 return;
             }
         } else {

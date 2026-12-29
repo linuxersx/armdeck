@@ -21,7 +21,9 @@ ln -sfn libhexagonrpc.so.0.5 "$RDIR/usr/lib/libhexagonrpc.so.0"
 # 每机型 SSC 配置（来自 stock Android 的 sensors config + persist registry）。
 # 没有数据包的机型跳过；服务端按 DTB 选择目录。
 install -d -m 0755 "$RDIR/usr/share/armdeck/ssc"
-for id in ayn-odin-2 ayn-odin-2-portal ayn-odin-3 ayn-odin-3-portal ayn-thor; do
+for id in ayn-odin-2 ayn-odin-2-portal ayn-odin-3 ayn-odin-3-portal ayn-thor \
+          ayaneo-pocket-ds ayaneo-pocket-s2 retroid-pocket-6 retroid-pocket-nova \
+          konkr-pocket-fit; do
   f="$SRC/data/$id.tar.gz"
   [[ -f "$f" ]] || { warn "armdeck-ssc: no data for $id"; continue; }
   d="$RDIR/usr/share/armdeck/ssc/$id"

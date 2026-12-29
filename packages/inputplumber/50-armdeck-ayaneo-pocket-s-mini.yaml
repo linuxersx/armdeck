@@ -1,0 +1,56 @@
+# AYANEO Pocket S Mini — ArmDeck InputPlumber 设备配置
+# 按 DTB model/compatible 匹配；日文布局，MCU 输入走 ayaneo_mcu_japanese。
+# gpio-keys-pocket-s-mini 节点走 ayaneo_pocketsmini_gpio。
+# 盲适配，待实机验证。
+# AYANEO Pocket S Mini — ArmDeck InputPlumber device config
+# Matches by DTB model/compatible; Japanese layout uses the ayaneo_mcu_japanese map.
+# The gpio-keys-pocket-s-mini node uses the ayaneo_pocketsmini_gpio map.
+# Blind support, pending on-device verification.
+version: 1
+kind: CompositeDevice
+name: AYANEO Pocket S Mini
+options:
+  auto_manage: true
+matches:
+  - udev:
+      sys_path: /sys/firmware/devicetree/base
+      attributes:
+        - name: model
+          value: AYANEO Pocket S Mini
+  - udev:
+      sys_path: /sys/firmware/devicetree/base
+      attributes:
+        - name: compatible
+          value: ayaneo,pocket-s-mini
+source_devices:
+  # AYANEO MCU 原始手柄输入 / AYANEO MCU raw gamepad input
+  - group: gamepad
+    unique: false
+    capability_map_id: ayaneo_mcu_japanese
+    evdev:
+      vendor_id: "1c4f"
+      product_id: "0002"
+      handler: event*
+  # Xbox/dinput 模拟手柄（045e:028e）/ Xbox/dinput pad (045e:028e)
+  - group: gamepad
+    capability_map_id: ayaneo_mcu_japanese
+    evdev:
+      vendor_id: "045e"
+      product_id: "028e"
+      handler: event*
+  # AYANEO dinput 手柄（4001:0428）/ AYANEO dinput gamepad (4001:0428)
+  - group: gamepad
+    capability_map_id: ayaneo_mcu_japanese
+    evdev:
+      vendor_id: "4001"
+      product_id: "0428"
+      handler: event*
+  # 电源/功能 GPIO 按键 / Power and function GPIO keys
+  - group: gamepad
+    capability_map_id: ayaneo_pocketsmini_gpio
+    evdev:
+      name: gpio-keys-pocket-s-mini
+      handler: event*
+target_devices:
+  - deck-uhid
+  - keyboard

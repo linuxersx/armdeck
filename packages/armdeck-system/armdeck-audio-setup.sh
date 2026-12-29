@@ -36,6 +36,7 @@ case "$COMPAT" in
 	# 等 ADSP 服务/固件注册完成后再加载声卡机驱动，沿用原 unit 的 3s 等待。
 	sleep 3
 	modprobe snd_soc_sc8280xp || log "qcom: modprobe snd_soc_sc8280xp failed"
+	modprobe snd_soc_sm8250 || log "qcom: modprobe snd_soc_sm8250 failed"
 	;;
 esac
 
@@ -63,7 +64,9 @@ card_line() {
 CARD=""
 i=0
 while [ "$i" -lt 30 ]; do
-	for pat in "AYN-Odin2" "SM8750-AYN" "Pocket Advance" "Air Mini"; do
+	for pat in "AYN-Odin2" "SM8750-AYN" "Pocket Advance" "Air Mini" \
+		"Thor Lite" "AirYPro" "PocketMax" "RetroidPocket" \
+		"SM8650-APS2" "AYANEO Pocket" "SM8550-APS" "SM8750-KONKR"; do
 		CARD=$(card_index_for "$pat")
 		[ -n "$CARD" ] && break
 	done
@@ -131,6 +134,8 @@ apply_generic() {
 # ---------------------------------------------------------------------------
 MACHINE=generic
 case "$CARDNAME $MODEL $COMPAT" in
+	*"Thor Lite"*|*AirYPro*|*PocketMax*|*RetroidPocket*|*SM8650-APS2*|*"AYANEO Pocket"*|*SM8550-APS*|*SM8750-KONKR*)
+		MACHINE=ucm ;;
 	*"AYN-Odin2"*|*odin2portal*|*qcs8550*)
 		MACHINE=odin2portal ;;
 	*"SM8750-AYN"*|*odin3*|*sm8750*)
@@ -144,6 +149,11 @@ esac
 log "machine: $MACHINE (model: ${MODEL:-unknown})"
 
 case "$MACHINE" in
+	ucm)
+		# 新机型使用 UCM2 + WirePlumber 路由，不再手工改 amixer。
+		# New models use UCM2 + WirePlumber routing; skip manual amixer routes.
+		log "machine: ucm (UCM2 managed), skip manual route"
+		;;
 	odin2portal)
 		apply_group "PRIMARY_MI2S_RX Audio Mixer MultiMedia1|on" ||
 			apply_generic

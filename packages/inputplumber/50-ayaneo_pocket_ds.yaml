@@ -1,0 +1,58 @@
+# AYANEO Pocket DS — ArmDeck InputPlumber 设备配置（覆盖上游同名文件）
+# 按 DTB model/compatible 匹配；armdeck-device-quirks 把 MCU 切到 default 模式。
+# 源使用预置 aya10 / aya11 / dinput_generic map，默认 target deck-uhid。
+# 盲适配，待实机验证。
+# AYANEO Pocket DS — ArmDeck InputPlumber device config (overrides upstream file)
+# Matches by DTB model/compatible; armdeck-device-quirks switches the MCU to default mode.
+# Sources use prebuilt aya10 / aya11 / dinput_generic maps, default target deck-uhid.
+# Blind support, pending on-device verification.
+version: 1
+kind: CompositeDevice
+name: AYANEO Pocket DS
+options:
+  auto_manage: true
+matches:
+  - udev:
+      sys_path: /sys/firmware/devicetree/base
+      attributes:
+        - name: model
+          value: AYANEO Pocket DS
+  - udev:
+      sys_path: /sys/firmware/devicetree/base
+      attributes:
+        - name: compatible
+          value: ayaneo,pocket-ds
+source_devices:
+  # AYANEO DInput 模式手柄（4001:0428）/ AYANEO DInput-mode gamepad (4001:0428)
+  - group: gamepad
+    capability_map_id: aya10
+    evdev:
+      name: AYANEO Controller
+      vendor_id: "4001"
+      product_id: "0428"
+      handler: event*
+  # 同设备 hidraw 震动输出 / Rumble output on the same HID device
+  - group: gamepad
+    hidraw:
+      vendor_id: 0x4001
+      product_id: 0x0428
+      interface_num: 0
+  # XInput 模式模拟手柄（045e:028e）/ XInput-mode pad (045e:028e)
+  - group: gamepad
+    capability_map_id: aya11
+    evdev:
+      vendor_id: "045e"
+      product_id: "028e"
+      handler: event*
+  # AYANEO DEVICE 额外按键 / AYANEO DEVICE extra keys
+  - group: keyboard
+    capability_map_id: aya10
+    evdev:
+      name: AYANEO DEVICE
+      vendor_id: "1c4f"
+      product_id: "0002"
+      handler: event*
+target_devices:
+  - deck-uhid
+  - keyboard
+  - mouse

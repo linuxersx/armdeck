@@ -19,7 +19,7 @@ ensure_sha() {
 ensure_sha "$SRC/usr/share/decky-loader/webpack/PluginLoader" \
   6320bcf990aacc1c7a8aff67e17c98ece66601d1a7cc3d21d4259c7273adb2bb
 ensure_sha "$SRC/usr/share/decky-loader/vite/PluginLoader" \
-  71b3032ee2ec6ebad4b2d3536fd4ffba47029c725062bf668229a2f61ead760b
+  2c448e6610275d649f94e0e8c55b1b48b8f3cc49c591a7083e0a929d1ec2e5d6
 
 for ui in webpack vite; do
   install -Dm755 "$SRC/usr/share/decky-loader/$ui/PluginLoader" \

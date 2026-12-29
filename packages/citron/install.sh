@@ -19,8 +19,8 @@ else
   log(){ echo "$*"; }; ok(){ :; }; warn(){ echo "WARN: $*" >&2; }; die(){ echo "$*" >&2; exit 1; }
 fi
 
-TAG="51b46e25c9c3"
-SHA="7564eea39266953c8d62892db7c232217cc76ed9ad1f363dd9f73c5af7450dfa"
+TAG="9e4430cb6364"
+SHA="37d24aeabdda33f0f6612ab497d3b25db5245507308177e3cc33162dc7f960fd"
 BASE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CACHE="${CITRON_CACHE:-/tmp/armdeck-citron}"
 

@@ -9,7 +9,7 @@
 #   ./build.sh config     # 显式跑 olddefconfig（改 .config 后才需要）
 #
 # 统一基线是 linux-mtk-qcom（MTK 配置 + QCOM 支持），可用环境变量覆盖：
-#   KERNEL_TREE=linux-mtk-qcom  KERNEL_BUILDER=kernel-builder-mtkqcom
+#   KERNEL_TREE=linux-mtk-qcom  KERNEL_BUILDER=armdeck-unified-builder
 # 回滚旧 MTK-only 树：KERNEL_TREE=linux KERNEL_BUILDER=kernel-builder-7.3
 #   ./build.sh boot       # 用当前产物打包 boot.img（可选参数见下）
 #   ./build.sh sh         # 进构建容器
@@ -31,7 +31,7 @@ KERNEL_TREE="${KERNEL_TREE:-linux-mtk-qcom}"
 if [ -n "${KERNEL_BUILDER:-}" ]; then
     CTR="$KERNEL_BUILDER"
 elif [ "$KERNEL_TREE" = "linux-mtk-qcom" ]; then
-    CTR="kernel-builder-mtkqcom"
+    CTR="armdeck-unified-builder"
 else
     CTR="kernel-builder-7.3"
 fi

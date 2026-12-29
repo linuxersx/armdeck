@@ -1,3 +1,3 @@
-import { VFC } from 'react';
-declare const BoopIcon: VFC<any>;
+import { FC } from 'react';
+declare const BoopIcon: FC<any>;
 export default BoopIcon;
