@@ -133,11 +133,13 @@ mapping:
     target_event:
       gamepad:
         button: RightPaddle2
+  # Xbox 360 xpad 扳机轴为 ABS_Z（左）/ ABS_RZ（右），不是 ABS_BRAKE/ABS_GAS。
+  # Xbox 360 xpad triggers are ABS_Z (left) / ABS_RZ (right), not ABS_BRAKE/ABS_GAS.
   - name: Right Trigger
     source_events:
       - evdev:
           event_type: ABS
-          event_code: ABS_GAS
+          event_code: ABS_RZ
           value_type: trigger
     target_event:
       gamepad:
@@ -147,7 +149,7 @@ mapping:
     source_events:
       - evdev:
           event_type: ABS
-          event_code: ABS_BRAKE
+          event_code: ABS_Z
           value_type: trigger
     target_event:
       gamepad:
