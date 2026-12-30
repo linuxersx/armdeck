@@ -119,6 +119,12 @@ touch "$STEAM_BOOTSTRAP_CONFIG"
 export QT_IM_MODULE=steam
 export GTK_IM_MODULE=Steam
 
+# 未指定机型背景时默认使用 Steam Deck 更新界面背景图。
+# Default to the Steam Deck update UI background when no model-specific image is set.
+if [ -z "${STEAM_UPDATEUI_PNG_BACKGROUND:-}" ] && [ -f /usr/share/plymouth/themes/steamos/steamos-jupiter.png ]; then
+  export STEAM_UPDATEUI_PNG_BACKGROUND=/usr/share/plymouth/themes/steamos/steamos-jupiter.png
+fi
+
 export CURSOR_FILE="${HOME}/.local/share/Steam/tenfoot/resource/images/cursors/arrow.png"
 export XCURSOR_THEME=steam
 export XCURSOR_SCALE=256

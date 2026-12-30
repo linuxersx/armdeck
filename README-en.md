@@ -18,6 +18,7 @@ A Linux distribution for handheld gaming devices, based on Arch Linux ARM and th
   - Built-in gamepad driver `rsinput`: buttons, sticks, triggers, D-pad, back buttons, rumble and resume restore
   - InputPlumber manages virtual gamepad targets (`deck-uhid` / `switch-pro`, etc.) and button layouts
   - External USB / Bluetooth gamepad support, touchscreen and on-screen keyboard
+  - Chinese on-screen keyboard input in Steam Big Picture (IBus + pinyin engine)
 - **Display & GPU**
   - Per-device panel drivers, touchscreen, auto-rotation, brightness control and DPMS
   - Mesa PanVK / freedreno Vulkan and OpenGL support for Gamescope

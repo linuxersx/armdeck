@@ -104,6 +104,11 @@ pipewire-alsa
 wireplumber
 alsa-utils
 
+# Steam 大屏中文屏幕键盘（IBus + pinyin 引擎）
+# Steam Big Picture CJK on-screen keyboard (IBus + pinyin engine)
+ibus
+ibus-libpinyin
+
 # Fonts / GL
 # noto-fonts-cjk 提供简体/繁体/日/韩字形；RetroArch 自带字体缺简体常用字，
 # 由 retroarch/retroarch.cfg 里的 ozone_font / video_font_path 指向它。

@@ -4405,6 +4405,26 @@ pick_primary_focus_and_override(
 found:;
 	}
 
+	// SteamControlled 下 Steam 尚未发布焦点窗口时（例如客户端更新
+	// bootstrapper），允许 Steam 自己的窗口取得全局焦点，否则更新进度窗口
+	// 永远不会被合成，屏幕保持黑屏。
+	// Under SteamControlled with no Steam focus target yet (e.g. the client
+	// update bootstrapper), let a Steam window take global focus; otherwise
+	// the update progress dialog is never composited and the screen stays black.
+	if ( !focus && globalFocus && controlledFocus &&
+	     eStrategy == gamescope::VirtualConnectorStrategies::SteamControlled )
+	{
+		for ( steamcompmgr_win_t *candidate : vecPossibleFocusWindows )
+		{
+			if ( window_is_steam( candidate ) )
+			{
+				focus = candidate;
+				localGameFocused = focus->appID != 0;
+				break;
+			}
+		}
+	}
+
 	if ( !focus && ( !globalFocus || !controlledFocus ) )
 	{
 		if ( !vecPossibleFocusWindows.empty() )

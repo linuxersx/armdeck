@@ -18,6 +18,7 @@
   - 内置手柄驱动 `rsinput`：按键、摇杆、扳机、十字键、背键、震动与休眠恢复
   - InputPlumber 统一管理虚拟手柄目标（`deck-uhid` / `switch-pro` 等）与按键布局
   - 支持外接 USB / 蓝牙手柄，支持触摸屏与屏幕键盘
+  - Steam 大屏支持中文屏幕键盘输入（IBus + pinyin 引擎）
 - **显示与 GPU**
   - 各机型面板驱动、触摸屏、自动旋转、亮度调节与 DPMS
   - Mesa PanVK / freedreno Vulkan 与 OpenGL 支持，Gamescope 游戏显示
